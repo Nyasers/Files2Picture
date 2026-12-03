@@ -95,9 +95,9 @@ function mkFile(name, n) {
   return new File(parts, name, { type: "application/octet-stream" });
 }
 
-async function runEncode(format, chunkKB, round) {
+async function runEncode(chunkKB, round) {
   const file = mkFile("bench.bin", bytes);
-  const jobId = "enc-" + format + "-" + chunkKB + "-" + Date.now();
+  const jobId = "enc-" + chunkKB + "-" + Date.now();
   const done = waitMsg(jobId, (m) => m.type === "job-done");
   const err = waitMsg(jobId, (m) => m.type === "job-error");
 
@@ -109,7 +109,6 @@ async function runEncode(format, chunkKB, round) {
     targetBmpSize: 0,
     chunkSize: chunkKB,
     jobId,
-    format,
   });
   const ready = await waitMsg(jobId, (m) => m.type === "encode-ready");
   const tReady = performance.now() - t0;
@@ -133,23 +132,18 @@ async function runEncode(format, chunkKB, round) {
   try { await done; } catch (e) { await err.catch(() => {}); throw e; }
 
   row(
-    `R${round} F2P${format === "f2p7" ? 7 : 6} chunk=${chunkKB}KB`,
+    `R${round} chunk=${chunkKB}KB`,
     totalMs,
     `ready ${tReady.toFixed(0)}ms, 取流 ${fetchMs.toFixed(0)}ms, seg=${segCount}`,
   );
   return { segCount, total };
 }
 
-const CASES = [
-  ["f2p6", 64],
-  ["f2p6", 4096],
-  ["f2p7", 4096],
-  ["f2p7", 1024],
-];
+const CASES = [1024, 4096];
 // 两轮：第一轮含 JIT 预热与磁盘缓存冷启动，取第二轮作稳定值
 for (let round = 1; round <= 2; round++) {
-  for (const [fmt, kb] of CASES) {
-    await runEncode(fmt, kb, round);
+  for (const kb of CASES) {
+    await runEncode(kb, round);
   }
 }
 

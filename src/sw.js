@@ -887,8 +887,9 @@ async function runEncode(event, msg) {
       files,
       password,
       targetBmpSize,
-      // 编码器的 chunkSize 单位是字节，低于 1MB 一律抬到 1MB
-      chunkSize: Math.max(1024, chunkSize || 4096) * 1024,
+      // 编码器内部的块粒度，单位字节。读文件的固定开销主导小文件块，
+      // 低于 4MB 一律抬到 4MB：64MB 的读取次数从 64 降到 16。
+      chunkSize: Math.max(4096, chunkSize || 4096) * 1024,
       segInfo,
       encKey,
       segSalt,
