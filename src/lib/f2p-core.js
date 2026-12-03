@@ -27,6 +27,7 @@ export const F2P3 = 0x46325033;
 export const F2P4 = 0x46325034;
 export const F2P5 = 0x46325035;
 export const F2P6 = 0x46325036;
+export const F2P7 = 0x46325037;
 
 // ── 加密工具 ──
 
@@ -485,6 +486,146 @@ export async function readPayload(m, bp, len, chMap) {
     out[off] = buf[row * rb + pInRow * bps + chOff];
   }
   return out;
+}
+
+// ── F2P7：32-bit 直写布局 ──
+// 32-bit BMP 行步长 = w×4，没有行填充，所以像素区在文件里是连续的一段：
+// 文件偏移 54 + i 恒等于 payload 第 i 字节。像素区之后的尾巴同样紧邻，
+// 对写入没有区别。整段 payload 因此可以 memcpy 进文件，不需要按像素或按行重组。
+//
+// 与 F2P6 的差别只在元数据：条目 nameLen 由 2B 改为 4B 并按 4B 对齐，
+// 索引加密区多一个 payloadSize 字段用于与文件长度交叉校验。payload 段的
+// 字节布局完全不变，所以 F2P7 解码器可以直读 F2P6 的 payload。
+
+export function bmpLayout7(payloadSize) {
+  // payload 就是 54 字节头之后的全部内容，没有额外余量：
+  // 像素区取不超过 payload 的最大正方形，剩下的是尾巴。
+  const ps = Math.max(4, payloadSize);
+  const k = Math.max(1, Math.floor(Math.sqrt(Math.floor(ps / 4))));
+  const pds = k * k * 4;
+  return { ps, w: k, h: k, pds, tailSize: ps - pds, fileSize: 54 + ps };
+}
+
+/** 32-bit BMP 头，bfSize 只声明到像素区结束（尾巴不计入，与 F2P6 一致） */
+export function bmpHeader7(layout) {
+  const { w, h, pds } = layout;
+  const hdr = new Uint8Array(54);
+  const v = new DataView(hdr.buffer);
+  v.setUint8(0, 0x42);
+  v.setUint8(1, 0x4d);
+  v.setUint32(2, pds + 54 > 0xffffffff ? 0xffffffff : pds + 54, true);
+  v.setUint32(10, 54, true);
+  v.setUint32(14, 40, true);
+  v.setInt32(18, w, true);
+  v.setInt32(22, -h, true);
+  v.setUint16(26, 1, true);
+  v.setUint16(28, 32, true);
+  v.setUint32(34, pds > 0xffffffff ? 0xffffffff : pds, true);
+  v.setInt32(38, 2835, true);
+  v.setInt32(42, 2835, true);
+  return hdr;
+}
+
+/**
+ * 零拷贝 BMP 写入器。
+ * 构造时已写好 54 字节 BMP 头，之后 wBytes 只接收 payload 字节。
+ * 内部持有一个固定容量的输出块，写入直接落到块里；块满就 emit 一次。
+ * 调用序列：wBytes(payload)… → finish()。
+ *
+ * @param {object}   layout    - bmpLayout7 返回值
+ * @param {function} emit       - (Uint8Array) => void，每块调用一次
+ * @param {number}   [chunkCap] - 输出块容量，默认 4 MiB
+ */
+export function createBmpSink(layout, emit, chunkCap) {
+  const { ps } = layout;
+  const cap = Math.max(65536, chunkCap || 4 * 1048576);
+  const fileSize = 54 + ps;
+  let emitted = 0;
+  let buf = new Uint8Array(Math.min(cap, fileSize));
+  let off = 0;
+  let written = 0;
+  let done = false;
+
+  function flush() {
+    if (off === 0) return;
+    emit(off === buf.length ? buf : buf.subarray(0, off));
+    emitted += off;
+    off = 0;
+    const remain = fileSize - emitted;
+    buf = new Uint8Array(Math.min(cap, remain));
+  }
+
+  // BMP 头直接落在第一块开头
+  const hdr = bmpHeader7(layout);
+  buf.set(hdr, 0);
+  off = hdr.length;
+
+  return {
+    layout,
+    get written() {
+      return written;
+    },
+    wBytes(src) {
+      if (done) throw Error("BMP 流已结束");
+      written += src.length;
+      if (written > ps)
+        throw Error("payload 超出分卷容量: " + written + " > " + ps);
+      let i = 0;
+      const n = src.length;
+      while (i < n) {
+        if (off === buf.length) flush();
+        const room = buf.length - off;
+        const take = room < n - i ? room : n - i;
+        // 整段装得下时走零拷贝快路径，绝大多数调用落在这里
+        if (take === n && i === 0) buf.set(src, off);
+        else buf.set(src.subarray(i, i + take), off);
+        off += take;
+        i += take;
+      }
+    },
+    w8(v) {
+      this.wBytes(new Uint8Array([v & 0xff]));
+    },
+    w32(v) {
+      this.wBytes(
+        new Uint8Array([(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff]),
+      );
+    },
+    w64(v) {
+      const hi = Math.floor(v / 0x100000000) >>> 0;
+      const lo = v >>> 0;
+      this.wBytes(
+        new Uint8Array([
+          (hi >>> 24) & 0xff,
+          (hi >>> 16) & 0xff,
+          (hi >>> 8) & 0xff,
+          hi & 0xff,
+          (lo >>> 24) & 0xff,
+          (lo >>> 16) & 0xff,
+          (lo >>> 8) & 0xff,
+          lo & 0xff,
+        ]),
+      );
+    },
+    finish() {
+      if (done) return;
+      done = true;
+      if (written !== ps)
+        throw Error("payload 长度不符: 写入 " + written + " 字节，应为 " + ps);
+      flush();
+    },
+  };
+}
+
+/**
+ * F2P7 直读：从 blob 取 payload 区间，一次 slice 整段返回。
+ * 32-bit 布局下 payload 与文件内容同构，无需按像素映射。
+ */
+export async function readPayload7(blob, offset, len) {
+  if (len <= 0) return new Uint8Array(0);
+  if (offset < 0 || offset + len > blob.size - 54)
+    throw Error("payload 区间越界: " + offset + "+" + len);
+  return new Uint8Array(await blob.slice(54 + offset, 54 + offset + len).arrayBuffer());
 }
 
 // ── 解码器边界校验 ──
