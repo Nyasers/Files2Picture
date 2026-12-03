@@ -8,11 +8,13 @@ import {
   extendBuffer,
   deriveEncKey,
   aesDecrypt,
+  assertFileCount,
 } from "../f2p-core.js";
 
 export async function decodeF2P5(file, m, password) {
   const hdr = await readPayload(m, 4, 4);
-  const fc = (hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
+  const fc = ((hdr[0] << 24) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3]) >>> 0;
+  assertFileCount(fc);
   const salt = await readPayload(m, 8, 16);
   const itb = await readPayload(m, 24, 4);
   const iter = (itb[0] << 24) | (itb[1] << 16) | (itb[2] << 8) | itb[3];
@@ -29,15 +31,19 @@ export async function decodeF2P5(file, m, password) {
   let buf = await readPayload(m, MS, 65536);
   let off = 0;
   const entries = [];
+  const cap = m.rb * m.h;
 
   for (let i = 0; i < fc; i++) {
     while (off + 42 > buf.length) {
       // 2 + 8 + 16 + 16 = 42
+      if (buf.length >= cap) throw Error("元数据越界");
       const more = await readPayload(m, MS + buf.length, 65536);
       buf = await extendBuffer(buf, more);
     }
     const nl = (buf[off] << 8) | buf[off + 1];
     off += 2;
+    if (off + nl + 8 + 16 + 16 > cap)
+      throw Error("元数据越界: nameLen=" + nl);
     while (off + nl + 8 + 16 + 16 > buf.length) {
       const more = await readPayload(m, MS + buf.length, 65536);
       buf = await extendBuffer(buf, more);

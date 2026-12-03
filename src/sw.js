@@ -475,6 +475,7 @@ function handleDecodeStreamPrepare(event, msg) {
     counter,
     bits,
     name,
+    chMap,
     keyRaw,
     chunkSize = 64,
   } = msg;
@@ -497,6 +498,7 @@ function handleDecodeStreamPrepare(event, msg) {
     counter: counter ? new Uint8Array(counter) : null,
     bits: bits || 0,
     name,
+    chMap: chMap || null,
     chunkSize,
     keyPromise,
   });
@@ -508,7 +510,7 @@ function handleDecodeStreamPrepare(event, msg) {
 // ── 解码分组准备（同步设 pending 条目，key 异步导入推迟到 fetch handler）──
 
 function handleDecodeGroup(event, msg) {
-  const { id, files, bmpFile, keyRaw, chunkSize } = msg;
+  const { id, files, bmpFile, keyRaw, chunkSize, chMap } = msg;
   if (!id || !files || !files.length || !bmpFile) {
     if (event.source)
       event.source.postMessage({
@@ -538,6 +540,7 @@ function handleDecodeGroup(event, msg) {
     })),
     keyPromise,
     chunkSize: chunkSize || 64,
+    chMap: chMap || null,
     dispatched: 0,
   });
 
@@ -682,7 +685,7 @@ async function serveDecodeStream(id) {
           const ck = (decJob.chunkSize || 64) * 1024;
           const take = Math.min(left, ck);
           let data;
-          data = await readPayload(bmp, pos, take);
+          data = await readPayload(bmp, pos, take, decJob.chMap || undefined);
           if (job.cancelled) break;
           let out = data;
           if (decJob.key && decJob.counter)
@@ -782,7 +785,7 @@ async function serveGroupStream(id, idx, filename) {
           const ck = (group.chunkSize || 64) * 1024;
           const take = Math.min(left, ck);
           let data;
-          data = await readPayload(bmp, pos, take);
+          data = await readPayload(bmp, pos, take, group.chMap || undefined);
           if (job.cancelled) break;
           let out = data;
           if (group.key && fi.counter)

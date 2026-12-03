@@ -2,7 +2,7 @@
 // F2P1 编码器（无加密，24-bit，通道映射 [2,1,0]）
 // ═══════════════════════════════════════════════
 
-import { buildBMPStream, F2P1 } from "../f2p-core.js";
+import { buildBMPStream24, F2P1 } from "../f2p-core.js";
 
 /**
  * 预计算 F2P1 BMP 尺寸
@@ -24,7 +24,7 @@ export function precomputeBmp(files) {
 }
 
 export function createBmpWriter(layout, onRow) {
-  return buildBMPStream(layout.ms + layout.ds, onRow);
+  return buildBMPStream24(layout.ms + layout.ds, onRow);
 }
 
 /**

@@ -99,6 +99,8 @@ BMP header（54 字节）中的三个关键字段：
 | F2P2     | `0x46325032` | 24-bit   | `[2,1,0]` 映射   | short        |            |
 | F2P1     | `0x46325031` | 24-bit   | `[2,1,0]` 映射   | 无加密       |            |
 
+编码入口只使用 F2P6。F2P1–F2P5 编码器保留在 `src/lib/coders/` 作为历史归档，不接入编码入口，仅用于生成旧格式样本；解码侧持续兼容 F2P1–F2P6，回归测试见 `tests/legacy/`。
+
 ## 架构
 
 编解码在 Service Worker 中执行，页面仅负责 UI 交互。下载通过 SW fetch 拦截 + 302 重定向 + ReadableStream 直出。

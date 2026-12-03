@@ -295,6 +295,131 @@ export function buildBMPStream(payloadSize, onRow) {
   };
 }
 
+// ── BMP 编码（24-bit，旧格式 F2P1–F2P3）──
+// 像素区内 k² 像素，通道映射 [2,1,0]：逻辑字节 0→R，1→G，2→B。
+// 像素区 (3w+rp)*h ≥ ps，数据不会跨入尾巴。
+
+export function buildBMPStream24(payloadSize, onRow) {
+  const ps = 8 + payloadSize;
+  const np = Math.ceil(ps / 3);
+  const sz = Math.max(4, Math.ceil(Math.sqrt(np)));
+  const w = sz,
+    h = sz;
+  const st = w * 3;
+  const rp = (4 - (st % 4)) % 4;
+  const rb = st + rp;
+  const pds = rb * h;
+  const fs = 14 + 40 + pds;
+
+  const hdr = new ArrayBuffer(54);
+  const v = new DataView(hdr);
+  v.setUint8(0, 0x42);
+  v.setUint8(1, 0x4d);
+  v.setUint32(2, fs, true);
+  v.setUint16(6, 0, true);
+  v.setUint16(8, 0, true);
+  v.setUint32(10, 54, true);
+  v.setUint32(14, 40, true);
+  v.setInt32(18, w, true);
+  v.setInt32(22, -h, true);
+  v.setUint16(26, 1, true);
+  v.setUint16(28, 24, true);
+  v.setUint32(30, 0, true);
+  v.setUint32(34, pds, true);
+  v.setInt32(38, 2835, true);
+  v.setInt32(42, 2835, true);
+  v.setUint32(46, 0, true);
+  v.setUint32(50, 0, true);
+
+  let rowBuf = new Uint8Array(rb);
+  let col = 0,
+    rowIdx = 0;
+  let bp = 0;
+  const ch = [2, 1, 0];
+  let writeChain = Promise.resolve();
+
+  function flushRow() {
+    if (onRow) {
+      const copy = new Uint8Array(rowBuf);
+      writeChain = writeChain.then(() => onRow(copy));
+    }
+    rowBuf = new Uint8Array(rb);
+    col = 0;
+    rowIdx++;
+  }
+
+  return {
+    w,
+    h,
+    pds,
+    fs,
+    header: new Uint8Array(hdr),
+    wChunk(arr) {
+      let i = 0,
+        n = arr.length;
+      while (i < n && bp < ps) {
+        if (bp % 3 === 0 && i + 3 <= n && bp + 3 <= ps) {
+          const off = col * 3;
+          rowBuf[off + 2] = arr[i];
+          rowBuf[off + 1] = arr[i + 1];
+          rowBuf[off + 0] = arr[i + 2];
+          i += 3;
+          bp += 3;
+          col++;
+        } else {
+          const off = col * 3;
+          rowBuf[off + ch[bp % 3]] = arr[i];
+          i++;
+          bp++;
+          if (bp % 3 === 0) col++;
+        }
+        if (col >= w) flushRow();
+      }
+    },
+    w8(n) {
+      this.wChunk(new Uint8Array([n]));
+    },
+    w16(n) {
+      this.wChunk(new Uint8Array([n >>> 8, n & 255]));
+    },
+    w32(n) {
+      this.wChunk(new Uint8Array([n >>> 24, n >>> 16, n >>> 8, n & 255]));
+    },
+    w64(n) {
+      const hi = Math.floor(n / 0x100000000) >>> 0;
+      const lo = n >>> 0;
+      this.wChunk(
+        new Uint8Array([
+          (hi >>> 24) & 0xff,
+          (hi >>> 16) & 0xff,
+          (hi >>> 8) & 0xff,
+          hi & 0xff,
+          (lo >>> 24) & 0xff,
+          (lo >>> 16) & 0xff,
+          (lo >>> 8) & 0xff,
+          lo & 0xff,
+        ]),
+      );
+    },
+    pad() {
+      if (bp < ps) this.wChunk(new Uint8Array(ps - bp));
+      if (col > 0 && onRow) {
+        const copy = new Uint8Array(rowBuf);
+        writeChain = writeChain.then(() => onRow(copy));
+        rowIdx++;
+      }
+      while (rowIdx < h && onRow) {
+        const copy = new Uint8Array(rb);
+        writeChain = writeChain.then(() => onRow(copy));
+        rowIdx++;
+      }
+    },
+    flushAll() {
+      return writeChain;
+    },
+  };
+}
+
 // ── BMP 头读取 ──
 
 export async function readBmpHeader(blob) {
@@ -360,6 +485,14 @@ export async function readPayload(m, bp, len, chMap) {
     out[off] = buf[row * rb + pInRow * bps + chOff];
   }
   return out;
+}
+
+// ── 解码器边界校验 ──
+
+/** 文件数量必须是非负整数且不超过上限；超出直接拒绝，避免恶意 BMP 拖死循环 */
+export function assertFileCount(fc, max) {
+  if (!Number.isInteger(fc) || fc < 0 || fc > (max || 1000000))
+    throw Error("文件数量异常: " + fc);
 }
 
 // ── 缓冲区扩展（各解码器通用）──
