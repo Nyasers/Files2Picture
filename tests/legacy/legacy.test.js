@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 
 import { readPayload, aesDecrypt } from "../../src/lib/f2p-core.js";
 import { decodeContainer, quickDetect } from "../../src/lib/f2p-decode.js";
-import { buildLegacy, writeBmp } from "./harness-legacy.js";
+import { buildLegacy, writeBmp, encodeF2P1History } from "./harness-legacy.js";
 
 const EXPECT_BUGS = process.env.F2P_EXPECT_BUGS !== "0";
 
@@ -172,7 +172,21 @@ test("L5 nameLen 越过实际数据必须拒绝", async () => {
   );
 });
 
-test("L6 fileCount 为负（0xFFFFFFFF）必须拒绝", async () => {
+test("L7 历史 24-bit 编码器生成的 F2P1 样本 roundtrip", async () => {
+  const blob = await encodeF2P1History(FILES);
+  const dec = await decodeContainer(blob, "");
+  assert.equal(dec.entries.length, FILES.length);
+  assert.deepEqual(dec.chMap, [2, 1, 0]);
+  for (let i = 0; i < FILES.length; i++) {
+    const e = dec.entries[i];
+    assert.equal(e.name, FILES[i].name, `file ${i} name`);
+    assert.equal(e.size, FILES[i].data.length, `file ${i} size`);
+    const data = await readPayload(dec.meta, e.offset, e.size, dec.chMap);
+    assert.deepEqual(data, FILES[i].data, `file ${i} data`);
+  }
+});
+
+ test("L6 fileCount 为负（0xFFFFFFFF）必须拒绝", async () => {
   const logical = [
     0x46, 0x32, 0x50, 0x31,
     0xff, 0xff, 0xff, 0xff,

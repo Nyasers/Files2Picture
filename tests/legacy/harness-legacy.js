@@ -135,3 +135,155 @@ export async function buildLegacy(version, files, password, opts = {}) {
 
 /** 按 chMap 读出条目对应的数据（模拟 serveDecodeStream 的错误路径） */
 export { u32be, u64be, u16be };
+
+// ── 历史 24-bit 编码器（复刻 f9a5e2b 的 buildBMPStream）──
+// 像素区内 k² 像素，[2,1,0] 通道映射；像素区 = (3w+rp)*h ≥ ps，数据不跨入尾巴。
+
+export function buildBMPStream24(payloadSize, onRow) {
+  const ps = 8 + payloadSize;
+  const np = Math.ceil(ps / 3);
+  const sz = Math.max(4, Math.ceil(Math.sqrt(np)));
+  const w = sz,
+    h = sz;
+  const st = w * 3;
+  const rp = (4 - (st % 4)) % 4;
+  const rb = st + rp;
+  const pds = rb * h;
+  const fs = 14 + 40 + pds;
+
+  const hdr = new ArrayBuffer(54);
+  const v = new DataView(hdr);
+  v.setUint8(0, 0x42);
+  v.setUint8(1, 0x4d);
+  v.setUint32(2, fs, true);
+  v.setUint16(6, 0, true);
+  v.setUint16(8, 0, true);
+  v.setUint32(10, 54, true);
+  v.setUint32(14, 40, true);
+  v.setInt32(18, w, true);
+  v.setInt32(22, -h, true);
+  v.setUint16(26, 1, true);
+  v.setUint16(28, 24, true);
+  v.setUint32(30, 0, true);
+  v.setUint32(34, pds, true);
+  v.setInt32(38, 2835, true);
+  v.setInt32(42, 2835, true);
+  v.setUint32(46, 0, true);
+  v.setUint32(50, 0, true);
+
+  let rowBuf = new Uint8Array(rb);
+  let col = 0,
+    rowIdx = 0;
+  let bp = 0;
+  const ch = [2, 1, 0];
+  let writeChain = Promise.resolve();
+
+  function flushRow() {
+    if (onRow) {
+      const copy = new Uint8Array(rowBuf);
+      writeChain = writeChain.then(() => onRow(copy));
+    }
+    rowBuf = new Uint8Array(rb);
+    col = 0;
+    rowIdx++;
+  }
+
+  return {
+    w,
+    h,
+    pds,
+    fs,
+    header: new Uint8Array(hdr),
+    wChunk(arr) {
+      let i = 0,
+        n = arr.length;
+      while (i < n && bp < ps) {
+        if (bp % 3 === 0 && i + 3 <= n && bp + 3 <= ps) {
+          const off = col * 3;
+          rowBuf[off + 2] = arr[i];
+          rowBuf[off + 1] = arr[i + 1];
+          rowBuf[off + 0] = arr[i + 2];
+          i += 3;
+          bp += 3;
+          col++;
+        } else {
+          const off = col * 3;
+          rowBuf[off + ch[bp % 3]] = arr[i];
+          i++;
+          bp++;
+          if (bp % 3 === 0) col++;
+        }
+        if (col >= w) flushRow();
+      }
+    },
+    w8(n) {
+      this.wChunk(new Uint8Array([n]));
+    },
+    w16(n) {
+      this.wChunk(new Uint8Array([n >>> 8, n & 255]));
+    },
+    w32(n) {
+      this.wChunk(new Uint8Array([n >>> 24, n >>> 16, n >>> 8, n & 255]));
+    },
+    pad() {
+      if (bp < ps) this.wChunk(new Uint8Array(ps - bp));
+      if (col > 0 && onRow) {
+        const copy = new Uint8Array(rowBuf);
+        writeChain = writeChain.then(() => onRow(copy));
+        rowIdx++;
+      }
+      while (rowIdx < h && onRow) {
+        const copy = new Uint8Array(rb);
+        writeChain = writeChain.then(() => onRow(copy));
+        rowIdx++;
+      }
+    },
+    flushAll() {
+      return writeChain;
+    },
+  };
+}
+
+function concat(list) {
+  const n = list.reduce((s, a) => s + a.length, 0);
+  const out = new Uint8Array(n);
+  let o = 0;
+  for (const a of list) {
+    out.set(a, o);
+    o += a.length;
+  }
+  return out;
+}
+
+/** 用历史 24-bit 编码器生成 F2P1 样本 */
+export async function encodeF2P1History(entries) {
+  const files = entries.map((e) => new File([e.data], e.name));
+  const desc = entries.map((e) => ({ name: e.name, size: e.data.length }));
+  let ms = 8;
+  for (const f of desc) ms += 2 + te.encode(f.name).length + 4;
+  const ds = desc.reduce((s, f) => s + f.size, 0);
+
+  const rows = [];
+  const bmp = buildBMPStream24(ms + ds, (r) => rows.push(r));
+  bmp.w32(F2P1);
+  bmp.w32(desc.length);
+  for (const f of desc) {
+    const nb = te.encode(f.name);
+    bmp.w16(nb.length);
+    bmp.wChunk(nb);
+    bmp.w32(f.size);
+  }
+  for (const f of files) {
+    let pos = 0;
+    while (pos < f.size) {
+      const end = Math.min(pos + 65536, f.size);
+      const buf = await f.slice(pos, end).arrayBuffer();
+      bmp.wChunk(new Uint8Array(buf));
+      pos = end;
+    }
+  }
+  bmp.pad();
+  await bmp.flushAll();
+  return new Blob([concat([bmp.header, ...rows])]);
+}
+
