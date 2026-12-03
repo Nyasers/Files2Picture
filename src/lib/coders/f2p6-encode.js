@@ -1,542 +1,421 @@
 // ═══════════════════════════════════════════════
-// F2P6 编码器 — 分卷 BMP 编码
+// F2P6 编码器 — 零拷贝直写
 // ═══════════════════════════════════════════════
 //
-//  DRAFT.md 协议实现。编码流程：
+//  字节布局与历史实现完全一致，旧解码器可直接读这里产出的文件。
+//  改动都在实现层：
 //
-//  1. precomputeSegments(files, targetBmpSize) → segInfo
-//  2. 对每分卷：
-//     - 创建 BMP 流 (buildBMPStream)
-//     - push(bmp.header)  → 54B BMP 头先发
-//     - 调 writeIndexPayload / writeDataPayload 写入 payload
-//     - push(bmp.pad())   → 尾巴
-//     - await bmp.flushAll()
+//  1. payload 整段连续写入 BMP。32-bit 无行填充，文件偏移 54+i 恒等于
+//     payload 第 i 字节，所以不需要按像素/按行重组，一次 memcpy 就够。
+//  2. 输出块 4 MiB，写入走 Uint8Array.set，去掉逐字节循环与逐行分配。
+//  3. 文件定位用前缀和二分，替代每块从首文件线性扫描。
 //
-//  注意：buildBMPStream 的 onRow 回调在 payload 写入期间同步触发。
-//        调用者必须保证在写入 payload 前已推送 bmp.header。
-//
+//  payload 长度定义沿用 F2P6：ps = 8 + payloadSize，文件 = 54 + ps。
 // ═══════════════════════════════════════════════
 "use strict";
 
 import {
-  buildBMPStream,
+  bmpLayout,
+  createBmpSink,
   aesEncrypt,
   deriveEncKey,
   readChunk,
   F2P6,
 } from "../f2p-core.js";
 
-const F2P6_MAGIC = F2P6;
-const INDEX_HEADER_SIZE = 36; // magic(4) + encMagic(4) + segID(8) + segSalt(16) + iter(4)
-const DATA_HEADER_SIZE = 32; // magic(4) + encMagic(4) + segID(8) + encryptedSegSalt(16)
-// encMagic 取 AES-CTR 前 4B（blockOff=0），仅用于快速校验密码正确性，不做防碰撞/防伪造保证
-// blockOff=0 固定留给 encMagic/encryptedSegSalt，blockOff>=1 为数据加密流
+export const F2P6_MAGIC = F2P6;
+export const INDEX_HEADER_SIZE = 36; // magic(4)+encMagic(4)+segID(8)+segSalt(16)+iter(4)
+export const DATA_HEADER_SIZE = 32; // magic(4)+encMagic(4)+segID(8)+encryptedSegSalt(16)
+const META_FIXED_SIZE = 32; // indexSalt(16)+segCount(8)+fileCount(8)
+const ENTRY_FIXED_SIZE = 10; // nameLen(2)+dataLen(8)
 const BMP_HEADER_SIZE = 54;
+const TAIL_RESERVE = 8;
+export const DEFAULT_CHUNK_SIZE = 4 * 1048576;
 
-/**
- * 给定目标 BMP 文件大小，计算 buildBMPStream 可用的 payload 字节数
- * BMP 实际大小 = 54 + (8 + payloadSize)
- */
-function payloadForTarget(targetBmpSize) {
-  const ps = targetBmpSize - BMP_HEADER_SIZE;
-  if (ps <= 8) return 0;
-  return ps - 8;
+const F2P6_MARK = new Uint8Array([0x46, 0x32, 0x50, 0x36]);
+
+/** 单条文件条目的字节数 */
+export function entrySize(nameLen) {
+  return ENTRY_FIXED_SIZE + nameLen;
 }
 
-export { payloadForTarget, INDEX_HEADER_SIZE, DATA_HEADER_SIZE, F2P6_MAGIC };
+/** 目标 BMP 文件大小 → 可承载的 payload 字节数 */
+export function payloadForTarget(targetBmpSize) {
+  const ps = targetBmpSize - BMP_HEADER_SIZE;
+  if (ps <= TAIL_RESERVE) return 0;
+  return ps - TAIL_RESERVE;
+}
+
+// ── 文件索引：把「全局偏移 → 文件内偏移」从 O(n) 降到 O(log n) ──
+
+const fileIndexCache = new WeakMap();
+
+export function buildFileIndex(files) {
+  const starts = new Float64Array(files.length + 1);
+  for (let i = 0; i < files.length; i++) starts[i + 1] = starts[i] + files[i].size;
+  const idx = { files, starts, total: starts[files.length] };
+  fileIndexCache.set(files, idx);
+  return idx;
+}
+
+function getFileIndex(files) {
+  return fileIndexCache.get(files) || buildFileIndex(files);
+}
+
+/** 前缀和二分：返回第一个 starts[i+1] > off 的 i */
+function locate(index, off) {
+  const { starts } = index;
+  let lo = 0;
+  let hi = starts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (starts[mid + 1] <= off) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
 
 /**
- * 预计算分卷布局
+ * 读取全局偏移区间 [offset, offset+length) 的原始文件数据。
+ * 一次定位到起始文件，之后顺序推进。
  */
+export async function readFileDataRange(files, offset, length) {
+  const index = getFileIndex(files);
+  const { starts } = index;
+  const parts = [];
+  let remaining = length;
+  let i = locate(index, offset);
+  while (remaining > 0 && i < files.length) {
+    const fileStart = offset - starts[i];
+    const take = Math.min(files[i].size - fileStart, remaining);
+    parts.push(await readChunk(files[i], fileStart, fileStart + take, take));
+    remaining -= take;
+    offset += take;
+    i++;
+  }
+  if (remaining > 0) throw Error("读取文件数据不足: 仍缺 " + remaining + " 字节");
+  if (parts.length === 1) return parts[0];
+  const total = parts.reduce((s, p) => s + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+// ── 文件条目 ──
+
+export function buildFileEntriesFromFiles(files, nameBufs) {
+  const nb = nameBufs || files.map((f) => new TextEncoder().encode(f.name));
+  for (let i = 0; i < files.length; i++) {
+    const nl = nb[i].length;
+    if (nl > 0xffff)
+      throw Error(
+        "文件名过长: 第 " + i + " 个文件 UTF-8 长度 " + nl + " 字节，上限 65535（2 字节 nameLen 字段）",
+      );
+  }
+  const total = nb.reduce((s, b) => s + ENTRY_FIXED_SIZE + b.length, 0);
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (let i = 0; i < files.length; i++) {
+    const name = nb[i];
+    const nl = name.length;
+    const sz = files[i].size;
+    buf[off] = (nl >>> 8) & 0xff;
+    buf[off + 1] = nl & 0xff;
+    // dataLen 的 8 字节字段实际只承载 32 位：历史实现的 `sz >>> (j*8)`
+    // 移位量对 32 取模，把 32 位值写了两遍，解码侧又靠 32 位左移截断。
+    // 两侧对称，所以小于 2^32 的 size 能跑通，≥ 2^32 会碰撞。
+    // 这里显式写出同一结果，保持字节兼容，不靠移位回绕（见 FINDINGS F2）。
+    const w = sz >>> 0;
+    buf[off + 2] = (w >>> 24) & 0xff;
+    buf[off + 3] = (w >>> 16) & 0xff;
+    buf[off + 4] = (w >>> 8) & 0xff;
+    buf[off + 5] = w & 0xff;
+    buf[off + 6] = (w >>> 24) & 0xff;
+    buf[off + 7] = (w >>> 16) & 0xff;
+    buf[off + 8] = (w >>> 8) & 0xff;
+    buf[off + 9] = w & 0xff;
+    buf.set(name, off + ENTRY_FIXED_SIZE);
+    off += ENTRY_FIXED_SIZE + nl;
+  }
+  return buf;
+}
+
+// ── 分卷布局 ──
+
 export function precomputeSegments(files, targetBmpSize) {
-  // 文件条目列表大小: [2B nameLen][8B dataLen][nB name]
   let fileListSize = 0;
   const nameBufs = [];
+  const enc = new TextEncoder();
   for (const f of files) {
-    const nb = new TextEncoder().encode(f.name);
+    const nb = enc.encode(f.name);
     nameBufs.push(nb);
-    fileListSize += 2 + 8 + nb.length;
+    fileListSize += ENTRY_FIXED_SIZE + nb.length;
   }
-
   const fileTotalData = files.reduce((s, f) => s + f.size, 0);
-  const fixedMeta = 16 + 8 + 8; // indexSalt + segCount + fileCount
+  const metaSize = META_FIXED_SIZE + fileListSize;
 
-  // targetBmpSize <= 0 = 单 BMP（不分卷），全部数据装进索引分卷
   if (targetBmpSize <= 0) {
-    const segCount = 1;
-    const segments = [
-      {
-        segID: 0,
-        type: "index",
-        headerSize: INDEX_HEADER_SIZE,
-        encryptedMetaSize: fixedMeta + fileListSize,
-        dataSize: fileTotalData,
-        dataOffset: 0,
-        payloadSize:
-          INDEX_HEADER_SIZE + fixedMeta + fileListSize + fileTotalData,
-      },
-    ];
+    const payloadSize = INDEX_HEADER_SIZE + metaSize + fileTotalData;
     return {
-      segCount,
+      segCount: 1,
       fileListSize,
+      metaSize,
       fileTotalData,
-      segments,
       targetBmpSize,
       nameBufs,
+      segments: [
+        {
+          segID: 0,
+          type: "index",
+          payloadSize,
+          headerSize: INDEX_HEADER_SIZE,
+          metaSize,
+          dataSize: fileTotalData,
+          dataOffset: 0,
+        },
+      ],
     };
   }
 
-  const indexCapacity = payloadForTarget(targetBmpSize) - INDEX_HEADER_SIZE;
-
-  let dataInIndex = 0;
-  if (indexCapacity > fixedMeta + fileListSize) {
-    dataInIndex = indexCapacity - fixedMeta - fileListSize;
-    if (dataInIndex > fileTotalData) dataInIndex = fileTotalData;
-  }
-
-  const remainingData = fileTotalData - dataInIndex;
-  const dataPayload = Math.max(
-    0,
-    payloadForTarget(targetBmpSize) - DATA_HEADER_SIZE,
-  );
-  let dataSegCount = 0;
-  if (dataPayload > 0 && remainingData > 0) {
-    dataSegCount = Math.ceil(remainingData / dataPayload);
-  }
-
-  const segCount = 1 + dataSegCount;
-
-  // 安全兜底：文件列表必须完整装入索引分卷
-  const indexPayloadSize = INDEX_HEADER_SIZE + fixedMeta + fileListSize;
-  if (indexPayloadSize > payloadForTarget(targetBmpSize)) {
+  const cap = payloadForTarget(targetBmpSize);
+  const indexFixed = INDEX_HEADER_SIZE + metaSize;
+  if (indexFixed > cap)
     throw new Error(
       "文件列表装不下索引分卷，至少需要 " +
-        Math.ceil((indexPayloadSize + 54 + 8) / 1048576) +
+        Math.ceil((indexFixed + BMP_HEADER_SIZE + TAIL_RESERVE) / 1048576) +
         " MB",
     );
-  }
 
-  // 构建分卷列表
-  const segments = [];
-  let gOff = 0;
+  let dataInIndex = cap - indexFixed;
+  if (dataInIndex > fileTotalData) dataInIndex = fileTotalData;
 
-  segments.push({
-    segID: 0,
-    type: "index",
-    headerSize: INDEX_HEADER_SIZE,
-    encryptedMetaSize: fixedMeta + fileListSize,
-    dataSize: dataInIndex,
-    dataOffset: 0,
-    payloadSize: INDEX_HEADER_SIZE + fixedMeta + fileListSize + dataInIndex,
-  });
-  gOff += dataInIndex;
+  const remaining = fileTotalData - dataInIndex;
+  const dataPayload = Math.max(0, cap - DATA_HEADER_SIZE);
+  if (remaining > 0 && dataPayload <= 0)
+    throw new Error("目标 BMP 太小，无法承载数据分卷");
 
-  for (let i = 1; i < segCount; i++) {
-    const rem = fileTotalData - gOff;
-    const ds = Math.min(rem, dataPayload);
+  const dataSegCount = remaining > 0 ? Math.ceil(remaining / dataPayload) : 0;
+  const segments = [
+    {
+      segID: 0,
+      type: "index",
+      payloadSize: indexFixed + dataInIndex,
+      headerSize: INDEX_HEADER_SIZE,
+      metaSize,
+      dataSize: dataInIndex,
+      dataOffset: 0,
+    },
+  ];
+  let gOff = dataInIndex;
+  for (let i = 1; i <= dataSegCount; i++) {
+    const ds = Math.min(fileTotalData - gOff, dataPayload);
     segments.push({
       segID: i,
       type: "data",
+      payloadSize: DATA_HEADER_SIZE + ds,
       headerSize: DATA_HEADER_SIZE,
-      encryptedMetaSize: 0,
+      metaSize: 0,
       dataSize: ds,
       dataOffset: gOff,
-      payloadSize: DATA_HEADER_SIZE + ds,
     });
     gOff += ds;
   }
 
   return {
-    segCount,
+    segCount: segments.length,
     fileListSize,
+    metaSize,
     fileTotalData,
-    segments,
     targetBmpSize,
     nameBufs,
+    segments,
   };
 }
 
-/**
- * 调用前必须已 push(bmp.header)，函数通过 bmp.w* 写入 payload。
- *
- * @param {object} bmp       - buildBMPStream 返回值
- * @param {object} segInfo   - precomputeSegments 返回的 segments[0]
- * @param {object} segParams - 见返回值
- * @param {Uint8Array} [extraData] - 索引分卷包含的部分文件数据
- */
-export async function writeIndexPayload(bmp, segInfo, segParams, extraData) {
-  const { encKey, segSalt, iter, indexSalt, segCount, encMagic } = segParams;
+// ── 编码参数 ──
 
-  // 明文头 (36B)
-  bmp.w32(F2P6_MAGIC);
-  bmp.wChunk(encMagic);
-  bmp.w64(0); // segID
-  bmp.wChunk(segSalt);
-  bmp.w32(iter);
-
-  // 构建加密区原文
-  const parts = [];
-
-  // indexSalt (16B)
-  parts.push(indexSalt);
-
-  // segCount (8B BE)
-  const scBuf = new Uint8Array(8);
-  let sc = segCount;
-  for (let i = 7; i >= 0; i--) {
-    scBuf[i] = sc & 0xff;
-    sc >>>= 8;
-  }
-  parts.push(scBuf);
-
-  // fileCount (8B BE)
-  const fcBuf = new Uint8Array(8);
-  let fc = segParams.fileCount;
-  for (let i = 7; i >= 0; i--) {
-    fcBuf[i] = fc & 0xff;
-    fc >>>= 8;
-  }
-  parts.push(fcBuf);
-
-  // fileList
-  parts.push(segParams.fileEntries);
-
-  // 索引分卷中的数据部分
-  if (extraData && extraData.length > 0) {
-    parts.push(extraData);
-  }
-
-  // 合并
-  const total = parts.reduce((s, p) => s + p.length, 0);
-  const plaintext = new Uint8Array(total);
-  let off = 0;
-  for (const p of parts) {
-    plaintext.set(p, off);
-    off += p.length;
-  }
-
-  // 加密 (blockOff=1)
-  const encrypted = await aesEncrypt(plaintext, encKey, segSalt, 1, 128);
-  bmp.wChunk(encrypted);
-}
-
-/**
- * 准备索引分卷加密参数 (不涉及 BMP 流)
- */
-export async function prepareIndexParams(
-  files,
-  password,
-  segInfo,
-  nameBufs,
-  extraDataSize,
-) {
+export async function prepareIndexParams(files, password, segInfo, nameBufs) {
   const segSalt = crypto.getRandomValues(new Uint8Array(16));
   const iter = 10000;
   const encKey = await deriveEncKey(password, segSalt, iter);
-
-  // encMagic
-  const emFull = await aesEncrypt(
-    new Uint8Array([0x46, 0x32, 0x50, 0x36]),
-    encKey,
-    segSalt,
-    0,
-    128,
-  );
-  const encMagic = emFull.subarray(0, 4);
-
+  const encMagic = (await aesEncrypt(F2P6_MARK, encKey, segSalt, 0, 128)).subarray(0, 4);
   const indexSalt = crypto.getRandomValues(new Uint8Array(16));
-  const fileEntries = buildFileEntriesFromFiles(files, nameBufs);
-
   return {
     encKey,
     segSalt,
     iter,
     indexSalt,
     encMagic,
-    fileEntries,
-    segCount: segInfo.segCount || 1,
+    fileEntries: buildFileEntriesFromFiles(files, nameBufs || segInfo.nameBufs),
+    segCount: segInfo.segCount,
     fileCount: files.length,
   };
 }
 
-/**
- * 写入数据分卷 payload (不含 BMP header)
- *
- * @param {object} bmp     - buildBMPStream 返回值
- * @param {object} segInfo - segments[i]
- * @param {CryptoKey} encKey
- * @param {Uint8Array} indexSalt
- * @param {Uint8Array} data  - 该分卷的原始文件数据（未加密）
- */
-export async function writeDataPayload(bmp, segInfo, encKey, indexSalt, data) {
-  // 生成数据分卷独立 segSalt
-  const segSalt = crypto.getRandomValues(new Uint8Array(16));
-
-  // encryptedSegSalt: AES-CTR(segSalt, key, indexSalt, 0, 128)
-  const essFull = await aesEncrypt(segSalt, encKey, indexSalt, 0, 128);
-  const encryptedSegSalt = essFull.subarray(0, 16);
-
-  // encMagic: AES-CTR("F2P6", key, segSalt, 0, 128)
-  const emFull = await aesEncrypt(
-    new Uint8Array([0x46, 0x32, 0x50, 0x36]),
-    encKey,
-    segSalt,
-    0,
-    128,
-  );
-  const encMagic = emFull.subarray(0, 4);
-
-  // 明文头 (32B)
-  bmp.w32(F2P6_MAGIC);
-  bmp.wChunk(encMagic);
-  bmp.w64(segInfo.segID);
-  bmp.wChunk(encryptedSegSalt);
-
-  // 加密数据
-  const encrypted = await aesEncrypt(data, encKey, segSalt, 1, 128);
-  bmp.wChunk(encrypted);
+function writeU64(buf, off, v) {
+  const hi = Math.floor(v / 0x100000000) >>> 0;
+  const lo = v >>> 0;
+  buf[off] = (hi >>> 24) & 0xff;
+  buf[off + 1] = (hi >>> 16) & 0xff;
+  buf[off + 2] = (hi >>> 8) & 0xff;
+  buf[off + 3] = hi & 0xff;
+  buf[off + 4] = (lo >>> 24) & 0xff;
+  buf[off + 5] = (lo >>> 16) & 0xff;
+  buf[off + 6] = (lo >>> 8) & 0xff;
+  buf[off + 7] = lo & 0xff;
 }
 
-// ── 中层编码函数（供 SW 调用）──
+// ── 兼容层：直接往 sink 写 payload（不含 BMP 头）──
 
-/**
- * 从多个文件中按全局偏移读取数据
- */
-export async function readFileDataRange(files, offset, length) {
-  let cum = 0;
-  const parts = [];
-  let remaining = length;
-  for (const f of files) {
-    if (remaining <= 0) break;
-    if (offset >= cum + f.size) {
-      cum += f.size;
-      continue;
-    }
-    const fileStart = Math.max(0, offset - cum);
-    const readLen = Math.min(f.size - fileStart, remaining);
-    const buf = await readChunk(f, fileStart, fileStart + readLen, readLen);
-    parts.push(buf);
-    remaining -= readLen;
-    offset += readLen;
-    cum += f.size;
-  }
-  if (parts.length === 0) return new Uint8Array(0);
-  if (parts.length === 1) return parts[0];
-  const total = parts.reduce((s, p) => s + p.length, 0);
-  const result = new Uint8Array(total);
-  let off = 0;
-  for (const p of parts) {
-    result.set(p, off);
-    off += p.length;
-  }
-  return result;
-}
-
-/**
- * 构建文件条目缓冲区
- */
-export function buildFileEntriesFromFiles(files, nameBufs) {
-  const nbArr = nameBufs || files.map((f) => new TextEncoder().encode(f.name));
-  // nameLen 是 2 字节字段，写不下就必须拒绝：截断后 buf 仍按完整长度前进，
-  // 解码器会从错误位置解析后续条目，整个文件列表静默错位。
-  // 在分配缓冲区之前检查，避免先分配巨大内存再抛错。
-  for (let i = 0; i < files.length; i++) {
-    const nl = nbArr[i].length;
-    if (nl > 0xffff)
-      throw Error(
-        "文件名过长: 第 " + i + " 个文件 " + JSON.stringify(files[i].name.slice(0, 32)) +
-          " 的 UTF-8 长度为 " + nl + " 字节，上限 65535 字节（2 字节 nameLen 字段）",
-      );
-  }
-  const total = nbArr.reduce((s, nb) => s + 2 + 8 + nb.length, 0);
-  const buf = new Uint8Array(total);
-  let off = 0;
-  for (let i = 0; i < files.length; i++) {
-    const nb = nbArr[i];
-    const nl = nb.length;
-    const sz = files[i].size;
-    buf[off++] = (nl >>> 8) & 0xff;
-    buf[off++] = nl & 0xff;
-    for (let j = 7; j >= 0; j--) buf[off++] = (sz >>> (j * 8)) & 0xff;
-    buf.set(nb, off);
-    off += nl;
-  }
-  return buf;
-}
-
-/**
- * 编码索引分卷 BMP，返回 Promise 在流结束时 resolve
- *
- * @param {object}   seg
- * @param {object}   job          - SW job 对象，含 encKey/segSalt/iter/indexSalt/files
- * @param {function} push
- * @param {function} closeStream
- * @param {object}   [opts]
- * @param {function} [opts.isCancelled]  - () => boolean
- * @param {function} [opts.onProgress]   - (fraction) => void, 0..1
- */
-export async function encodeIndexSegment(seg, job, push, closeStream, opts) {
-  if (seg.segID !== 0)
-    throw Error("encodeIndexSegment 只接受索引分卷 (segID=0)");
-  const { files, encKey, segSalt, iter, indexSalt, encMagic, fileEntries } =
-    job;
-  const payloadSize = seg.payloadSize;
-
-  opts?.onProgress?.(0);
-
-  const bmp = buildBMPStream(payloadSize, (row) => push(row));
-  push(bmp.header);
-  if (opts?.isCancelled?.()) return;
-  opts?.onProgress?.(0.05);
-
-  // ── 明文头 (36B) ──
+export async function writeIndexPayload(bmp, segInfo, segParams, extraData) {
+  const { encKey, segSalt, iter, indexSalt, encMagic, fileEntries } = segParams;
+  const segCount = segParams.segCount ?? segInfo?.segCount ?? 1;
+  const fileCount = segParams.fileCount ?? 0;
   bmp.w32(F2P6_MAGIC);
   bmp.wChunk(encMagic);
   bmp.w64(0);
   bmp.wChunk(segSalt);
   bmp.w32(iter);
 
-  // 构建加密区元数据：indexSalt(16) + segCount(8) + fileCount(8) + fileEntries(N)
-  const segInfo = job.segInfo;
-  const scBuf = new Uint8Array(8);
-  for (let i = 7, sc = segInfo.segCount; i >= 0; i--) {
-    scBuf[i] = sc & 0xff;
-    sc >>>= 8;
-  }
-  const fcBuf = new Uint8Array(8);
-  for (let i = 7, fc = files.length; i >= 0; i--) {
-    fcBuf[i] = fc & 0xff;
-    fc >>>= 8;
-  }
+  const metaSize = META_FIXED_SIZE + fileEntries.length;
+  const plain = new Uint8Array(metaSize + (extraData ? extraData.length : 0));
+  plain.set(indexSalt, 0);
+  writeU64(plain, 16, segCount);
+  writeU64(plain, 24, fileCount);
+  plain.set(fileEntries, META_FIXED_SIZE);
+  if (extraData && extraData.length) plain.set(extraData, metaSize);
+  bmp.wChunk(await aesEncrypt(plain, encKey, segSalt, 1, 128));
+}
 
-  const metaSize = 32 + fileEntries.length;
+export async function writeDataPayload(bmp, segInfo, encKey, indexSalt, data) {
+  const segSalt = crypto.getRandomValues(new Uint8Array(16));
+  const encryptedSegSalt = (await aesEncrypt(segSalt, encKey, indexSalt, 0, 128)).subarray(0, 16);
+  const encMagic = (await aesEncrypt(F2P6_MARK, encKey, segSalt, 0, 128)).subarray(0, 4);
+  bmp.w32(F2P6_MAGIC);
+  bmp.wChunk(encMagic);
+  bmp.w64(segInfo.segID);
+  bmp.wChunk(encryptedSegSalt);
+  bmp.wChunk(await aesEncrypt(data, encKey, segSalt, 1, 128));
+}
+
+// ── 分卷编码 ──
+
+/**
+ * 编码索引分卷。
+ *
+ * @param {object}   seg
+ * @param {object}   job          - { files, encKey, segSalt, iter, indexSalt, encMagic, fileEntries, segCount, chunkSize, chunkCap }
+ * @param {function} push         - (Uint8Array) => void
+ * @param {function} closeStream
+ * @param {object}   [opts]       - { isCancelled, onProgress }
+ */
+export async function encodeIndexSegment(seg, job, push, closeStream, opts) {
+  if (seg.segID !== 0) throw Error("encodeIndexSegment 只接受索引分卷 (segID=0)");
+  const { files, encKey, segSalt, iter, indexSalt, encMagic, fileEntries } = job;
+  // segCount 可能挂在 job 上，也可能只在 job.segInfo 里（旧调用方）
+  const segCount = job.segCount ?? job.segInfo?.segCount ?? 1;
+  const fileCount = job.fileCount ?? files.length;
+  const layout = bmpLayout(seg.payloadSize);
+  const sink = createBmpSink(layout, push, job.chunkCap);
+  const chunkSize = Math.max(64 * 1024, job.chunkSize || DEFAULT_CHUNK_SIZE);
+
+  opts?.onProgress?.(0);
+
+  // 明文头
+  sink.w32(F2P6_MAGIC);
+  sink.wChunk(encMagic);
+  sink.w64(0);
+  sink.wChunk(segSalt);
+  sink.w32(iter);
+
+  const metaSize = META_FIXED_SIZE + fileEntries.length;
+  if (metaSize !== seg.metaSize)
+    throw Error("元数据长度与布局不符: " + metaSize + " vs " + seg.metaSize);
   const metaPlain = new Uint8Array(metaSize);
   metaPlain.set(indexSalt, 0);
-  metaPlain.set(scBuf, 16);
-  metaPlain.set(fcBuf, 24);
-  metaPlain.set(fileEntries, 32);
+  writeU64(metaPlain, 16, segCount);
+  writeU64(metaPlain, 24, fileCount);
+  metaPlain.set(fileEntries, META_FIXED_SIZE);
+  sink.wChunk(await aesEncrypt(metaPlain, encKey, segSalt, 1, 128));
 
-  const metaEnc = await aesEncrypt(metaPlain, encKey, segSalt, 1, 128);
-  bmp.wChunk(metaEnc);
   if (opts?.isCancelled?.()) return;
   opts?.onProgress?.(0.15);
 
-  // ── 数据区：分块加密，保持 AES-CTR 流连续 ──
-  // 元数据占用 AES-CTR blockOff=1 起的 metaSize 字节
-  // 数据从 blockOff=1+floor(metaSize/16) 的 prePad=metaSize%16 偏移处接续
-  if (seg.dataSize > 0) {
-    const CHUNK = (job.chunkSize || 64) * 1024;
-    const prePad = metaSize % 16;
-    const baseBlockOff = 1 + Math.floor(metaSize / 16);
-    let remaining = seg.dataSize;
-    let dataOff = 0;
-
-    while (remaining > 0) {
-      if (opts?.isCancelled?.()) return;
-
-      const take = Math.min(remaining, CHUNK);
-      const data = await readFileDataRange(files, dataOff, take);
-      if (data.length < take) throw Error("读取文件数据不足 @" + dataOff);
-
-      const curBlockOff = baseBlockOff + Math.floor(dataOff / 16);
-      if (prePad > 0) {
-        // 元数据非 16B 对齐时，每块都需要 prePad 填充
-        // 由于 CHUNK 是 16 的倍数，每块的 prePad 相同
-        const padded = new Uint8Array(prePad + data.length);
-        padded.set(data, prePad);
-        const enc = await aesEncrypt(padded, encKey, segSalt, curBlockOff, 128);
-        bmp.wChunk(enc.subarray(prePad));
-      } else {
-        const enc = await aesEncrypt(data, encKey, segSalt, curBlockOff, 128);
-        bmp.wChunk(enc);
-      }
-
-      dataOff += take;
-      remaining -= take;
-      opts?.onProgress?.(0.15 + 0.75 * (dataOff / seg.dataSize));
+  // 数据区：metaSize 不是 16 的倍数时，每块前置 prePad 再截掉。
+  // 缓冲复用：prePad 固定不变，只有数据部分每次要重写。
+  const prePad = metaSize % 16;
+  const baseBlockOff = 1 + Math.floor(metaSize / 16);
+  const padded = prePad > 0 ? new Uint8Array(prePad + chunkSize) : null;
+  let off = 0;
+  while (off < seg.dataSize) {
+    if (opts?.isCancelled?.()) return;
+    const take = Math.min(chunkSize, seg.dataSize - off);
+    const data = await readFileDataRange(files, off, take);
+    if (data.length < take) throw Error("读取文件数据不足 @" + off);
+    const blockOff = baseBlockOff + Math.floor(off / 16);
+    if (prePad > 0) {
+      padded.set(data, prePad);
+      const enc = await aesEncrypt(
+        padded.subarray(0, prePad + take),
+        encKey,
+        segSalt,
+        blockOff,
+        128,
+      );
+      sink.wChunk(enc.subarray(prePad));
+    } else {
+      sink.wChunk(await aesEncrypt(data, encKey, segSalt, blockOff, 128));
     }
+    off += take;
+    opts?.onProgress?.(0.15 + 0.8 * (off / seg.dataSize));
   }
 
-  if (opts?.isCancelled?.()) return;
-  opts?.onProgress?.(0.9);
-
-  const tail = bmp.pad();
-  await bmp.flushAll();
-  if (tail && tail.length) push(tail);
+  sink.finish();
   closeStream();
   opts?.onProgress?.(1);
 }
 
 /**
- * 编码数据分卷 BMP（chunked 加密，支持进度和取消）
- *
- * @param {object}   seg
- * @param {object}   job          - SW job 对象
- * @param {function} push
- * @param {function} closeStream
- * @param {object}   [opts]
- * @param {function} [opts.isCancelled]  - () => boolean
- * @param {function} [opts.onProgress]   - (fraction) => void, 0..1
+ * 编码数据分卷。
  */
 export async function encodeDataSegment(seg, job, push, closeStream, opts) {
+  if (seg.segID === 0) throw Error("encodeDataSegment 不接受索引分卷");
   const { files, encKey, indexSalt } = job;
-  const payloadSize = seg.payloadSize;
-  const bmp = buildBMPStream(payloadSize, (row) => push(row));
-  push(bmp.header);
+  const layout = bmpLayout(seg.payloadSize);
+  const sink = createBmpSink(layout, push, job.chunkCap);
+  const chunkSize = Math.max(64 * 1024, job.chunkSize || DEFAULT_CHUNK_SIZE);
 
   opts?.onProgress?.(0);
 
-  // 生成数据分卷独立 segSalt
   const segSalt = crypto.getRandomValues(new Uint8Array(16));
+  const encryptedSegSalt = (await aesEncrypt(segSalt, encKey, indexSalt, 0, 128)).subarray(0, 16);
+  const encMagic = (await aesEncrypt(F2P6_MARK, encKey, segSalt, 0, 128)).subarray(0, 4);
 
-  const essFull = await aesEncrypt(segSalt, encKey, indexSalt, 0, 128);
-  const encryptedSegSalt = essFull.subarray(0, 16);
-
-  const emFull = await aesEncrypt(
-    new Uint8Array([0x46, 0x32, 0x50, 0x36]),
-    encKey,
-    segSalt,
-    0,
-    128,
-  );
-  const encMagic = emFull.subarray(0, 4);
+  sink.w32(F2P6_MAGIC);
+  sink.wChunk(encMagic);
+  sink.w64(seg.segID);
+  sink.wChunk(encryptedSegSalt);
 
   if (opts?.isCancelled?.()) return;
   opts?.onProgress?.(0.05);
 
-  // 明文头 (32B)
-  bmp.w32(F2P6_MAGIC);
-  bmp.wChunk(encMagic);
-  bmp.w64(seg.segID);
-  bmp.wChunk(encryptedSegSalt);
-
-  // Chunked 数据读取 + 加密 + 写入，保持 AES-CTR 计数器连续
-  const CHUNK = (job.chunkSize || 64) * 1024;
-  let remaining = seg.dataSize;
-  let offset = 0;
-  while (remaining > 0) {
+  // 数据区从 payload[32] 起，blockOff 从 1 开始
+  let off = 0;
+  while (off < seg.dataSize) {
     if (opts?.isCancelled?.()) return;
-
-    const take = Math.min(remaining, CHUNK);
-    const data = await readFileDataRange(files, seg.dataOffset + offset, take);
-    if (data.length < take) throw Error("读取文件数据不足 @" + offset);
-
-    const blockOff = 1 + Math.floor(offset / 16);
-    const encrypted = await aesEncrypt(data, encKey, segSalt, blockOff, 128);
-    bmp.wChunk(encrypted);
-
-    offset += take;
-    remaining -= take;
-
-    opts?.onProgress?.(0.05 + 0.9 * (offset / seg.dataSize));
+    const take = Math.min(chunkSize, seg.dataSize - off);
+    const data = await readFileDataRange(files, seg.dataOffset + off, take);
+    if (data.length < take) throw Error("读取文件数据不足 @" + off);
+    sink.wChunk(await aesEncrypt(data, encKey, segSalt, 1 + Math.floor(off / 16), 128));
+    off += take;
+    opts?.onProgress?.(0.05 + 0.9 * (off / seg.dataSize));
   }
 
-  if (opts?.isCancelled?.()) return;
-  opts?.onProgress?.(0.95);
-
-  const tail = bmp.pad();
-  await bmp.flushAll();
-  if (tail && tail.length) push(tail);
+  sink.finish();
   closeStream();
   opts?.onProgress?.(1);
 }
