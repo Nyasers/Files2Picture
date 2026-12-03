@@ -119,6 +119,25 @@ test("F2P7 分卷 + 区间读取", async () => {
   }
 });
 
+test("F2P7 空密码仍走 PBKDF2 派生，往返正常", async () => {
+  const files = [mkFile("plain.bin", 5000, 9), mkFile("b.txt", 1, 10)];
+  const { segInfo, segBlobs } = await encode(files, "");
+  const { indexInfo, dataSegs } = await decode(segInfo, segBlobs, "");
+  for (let i = 0; i < files.length; i++) {
+    const out = await extractFileData7(indexInfo, dataSegs, i);
+    assert.ok(eqBytes(out, files[i].data), "空密码文件 " + i + " 不一致");
+  }
+  // 空密码与任意非空密码必须得到不同的密文布局：
+  // 若实现跳过加密，两边的 header 长度不会一样，且数据区会直接可读。
+  const buf = new Uint8Array(await segBlobs[0].arrayBuffer());
+  assert.notDeepEqual(
+    Array.from(files[0].data.subarray(0, 16)),
+    Array.from(buf.subarray(54 + indexInfo.metaSize + 36, 54 + indexInfo.metaSize + 52)),
+    "空密码下数据区不应该是明文",
+  );
+  await assert.rejects(() => decode(segInfo, segBlobs, "x"), /密码错误/);
+});
+
 test("F2P7 密码错误必须失败", async () => {
   const files = [mkFile("a.bin", 999, 2)];
   const { segInfo, segBlobs } = await encode(files, "right");
