@@ -50,8 +50,8 @@ F2P1（共 8 字节）：`magic(4) + fileCount(4)`，无加密。
 - F2P2 / F2P3 / F2P4：每文件独立 `dataNonce(12)`，AES-CTR `bits=32`
 - F2P5：每文件独立 `dataCounter(16)`，AES-CTR `bits=128`
 
-## 重要：当前旧编码器与解码器不配套
+## 旧编码器的位深
 
-`src/lib/coders/f2p1-encode.js` 等旧编码器已改用 32-bit 的 `buildBMPStream`，生成的样本是 32-bit BGRA 原生布局；而 F2P1–F2P3 解码器期望 24-bit + 通道映射。两者无法互相还原。旧编码器已不再被任何入口调用（`f2p-encode.js` 不再导出它），属于遗留死代码。
+F2P1–F2P3 编码器使用 `buildBMPStream24`（`f2p-core.js`，从 f9a5e2b 恢复的历史实现）：24-bit、`[2,1,0]` 映射、像素区 `(3w+rp)*h ≥ ps`。F2P4/F2P5/F2P6 使用 32-bit 的 `buildBMPStream`。
 
-因此测试样本由 `harness-legacy.js` 手工构造，不复用旧编码器。
+测试样本以 `harness-legacy.js` 手工构造为主，L8 另用恢复后的旧编码器生成。

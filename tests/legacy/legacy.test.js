@@ -11,27 +11,13 @@ import assert from "node:assert/strict";
 
 import { readPayload, aesDecrypt } from "../../src/lib/f2p-core.js";
 import { decodeContainer, quickDetect } from "../../src/lib/f2p-decode.js";
+import {
+  precomputeBmp as pc1,
+  createBmpWriter as cw1,
+  writeF2P1Header,
+  writeF2P1Data,
+} from "../../src/lib/coders/f2p1-encode.js";
 import { buildLegacy, writeBmp, encodeF2P1History } from "./harness-legacy.js";
-
-const EXPECT_BUGS = process.env.F2P_EXPECT_BUGS !== "0";
-
-/** 默认模式断言缺陷存在；严格模式断言不变量成立 */
-function knownBug(id, holds, detail) {
-  if (EXPECT_BUGS) {
-    assert.equal(
-      holds,
-      false,
-      "[" + id + "] 缺陷似乎已被修复，请更新 FINDINGS-LEGACY.md 并改成正向断言。" +
-        (detail ? " | " + detail : ""),
-    );
-  } else {
-    assert.equal(
-      holds,
-      true,
-      "[" + id + "] 反例（严格模式）：" + detail,
-    );
-  }
-}
 
 const CHMAPS = { 1: [2, 1, 0], 2: [2, 1, 0], 3: [2, 1, 0, 3], 4: null, 5: null };
 const VERSIONS = [1, 2, 3, 4, 5];
@@ -156,20 +142,7 @@ test("L5 nameLen 越过实际数据必须拒绝", async () => {
     ...new Array(10).fill(0x41),
   ];
   const blob = writeBmp(10, 10, 24, logical, [2, 1, 0]);
-  let entries = null;
-  let err = null;
-  try {
-    entries = (await decodeContainer(blob, "")).entries;
-  } catch (e) {
-    err = e;
-  }
-  const rejected = !!err;
-  knownBug(
-    "L5",
-    rejected,
-    "nameLen=65535 但实际数据不足 10 字节，解码器不报错，条目: " +
-      JSON.stringify(entries && entries.map((e) => ({ nameLen: e.name.length, size: e.size }))),
-  );
+  await assert.rejects(() => decodeContainer(blob, ""), /元数据越界/);
 });
 
 test("L7 历史 24-bit 编码器生成的 F2P1 样本 roundtrip", async () => {
@@ -186,25 +159,55 @@ test("L7 历史 24-bit 编码器生成的 F2P1 样本 roundtrip", async () => {
   }
 });
 
- test("L6 fileCount 为负（0xFFFFFFFF）必须拒绝", async () => {
+test("L8 旧编码器（24-bit）生成的 F2P1 样本能被 decodeContainer 解回", async () => {
+  const files = FILES.map((f) => new File([f.data], f.name));
+  const desc = FILES.map((f) => ({ name: f.name, size: f.data.length }));
+  const layout = pc1(desc);
+  const rows = [];
+  const bmp = cw1(layout, (r) => rows.push(r));
+  await writeF2P1Header(bmp, desc);
+  for (const f of files) await writeF2P1Data(bmp, f);
+  bmp.pad();
+  await bmp.flushAll();
+  const out = new Uint8Array(54 + rows.reduce((s, r) => s + r.length, 0));
+  out.set(bmp.header, 0);
+  let o = 54;
+  for (const r of rows) {
+    out.set(r, o);
+    o += r.length;
+  }
+  const blob = new Blob([out]);
+  const det = await quickDetect(blob);
+  assert.ok(det && det.includes("24-bit"), "detected: " + det);
+  const dec = await decodeContainer(blob, "");
+  assert.deepEqual(dec.chMap, [2, 1, 0]);
+  assert.equal(dec.entries.length, FILES.length);
+  for (let i = 0; i < FILES.length; i++) {
+    const e = dec.entries[i];
+    assert.equal(e.name, FILES[i].name, `file ${i} name`);
+    const data = await readPayload(dec.meta, e.offset, e.size, dec.chMap);
+    assert.deepEqual(data, FILES[i].data, `file ${i} data`);
+  }
+});
+
+test("L6 fileCount 为负（0xFFFFFFFF）必须拒绝", async () => {
   const logical = [
     0x46, 0x32, 0x50, 0x31,
     0xff, 0xff, 0xff, 0xff,
     ...new Array(10).fill(0x41),
   ];
   const blob = writeBmp(10, 10, 24, logical, [2, 1, 0]);
-  let entries = null;
-  let err = null;
-  try {
-    entries = (await decodeContainer(blob, "")).entries;
-  } catch (e) {
-    err = e;
-  }
-  const rejected = !!err;
-  knownBug(
-    "L6",
-    rejected,
-    "fileCount=0xFFFFFFFF 被当成 -1，循环跳过并返回空列表: entries=" +
-      (entries ? entries.length : "throw"),
-  );
+  await assert.rejects(() => decodeContainer(blob, ""), /文件数量异常/);
+});
+
+test("L6b fileCount 超大必须在解析前拒绝，不得挂起", async () => {
+  const logical = [
+    0x46, 0x32, 0x50, 0x31,
+    0x7f, 0xff, 0xff, 0xff,
+    ...new Array(10).fill(0x41),
+  ];
+  const blob = writeBmp(10, 10, 24, logical, [2, 1, 0]);
+  const t0 = Date.now();
+  await assert.rejects(() => decodeContainer(blob, ""), /文件数量异常/);
+  assert.ok(Date.now() - t0 < 1000, "解码耗时过长: " + (Date.now() - t0) + "ms");
 });

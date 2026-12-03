@@ -2,7 +2,7 @@
 // F2P3 编码器（加密，32-bit，通道映射 [2,1,0,3]）
 // ═══════════════════════════════════════════════
 
-import { buildBMPStream, aesEncrypt, F2P3 } from "../f2p-core.js";
+import { buildBMPStream24, aesEncrypt, F2P3 } from "../f2p-core.js";
 
 /**
  * 预计算 F2P3 BMP 尺寸
@@ -25,7 +25,7 @@ export function precomputeBmp(files, nameEnc) {
 }
 
 export function createBmpWriter(layout, onRow) {
-  return buildBMPStream(layout.ms + layout.ds, onRow);
+  return buildBMPStream24(layout.ms + layout.ds, onRow);
 }
 
 /**
