@@ -16,20 +16,8 @@ import {
   encodeIndexSegment,
   encodeDataSegment,
   buildFileEntriesFromFiles,
+  buildFileIndex,
 } from "./lib/f2p-encode.js";
-import {
-  precomputeSegments7,
-  prepareEncodeParams7,
-  encodeIndexSegment7,
-  encodeDataSegment7,
-  buildFileIndex as buildFileIndex7,
-  DATA_HEADER_SIZE as F2P7_DATA_HEADER_SIZE,
-} from "./lib/coders/f2p7-encode.js";
-import {
-  decodeIndexSegment7,
-  verifyDataSegment7,
-  extractFileDataRange7,
-} from "./lib/coders/f2p7-decode.js";
 import { extractFileDataRange } from "./lib/coders/f2p6-decode.js";
 
 // ═══════════════════════════════════════════════
@@ -296,7 +284,6 @@ const pendingDecodeStreams = new Map(); // jobId -> { bmpFile, key, offset, size
 const pendingDecodeGroups = new Map(); // groupId -> { files: [{offset,size,counter,bits,name}], key, chunkSize }
 const pendingEncodeGroups = new Map(); // id -> { jobId, segCount, segments: [{segID, segInfo}] }
 const pendingF2P6DecodeGroups = new Map(); // id -> { key, entries, blobs: [bmpMeta], segments }
-const pendingF2P7DecodeGroups = new Map(); // id -> { key, entries, segs }
 const fileRoutes = new Map(); // hash -> { id, idx, kind }
 let jobIdCounter = 0;
 
@@ -328,9 +315,6 @@ self.addEventListener("message", (event) => {
       break;
     case "f2p6-decode-group":
       handleF2P6DecodePrepare(event, msg);
-      break;
-    case "f2p7-decode-group":
-      handleF2P7DecodePrepare(event, msg);
       break;
   }
 });
@@ -390,22 +374,9 @@ self.addEventListener("fetch", async (event) => {
         const decGroup = pendingDecodeGroups.get(id);
         const encGroup = pendingEncodeGroups.get(id);
         const f2p6Group = pendingF2P6DecodeGroups.get(id);
-        const f2p7Group = pendingF2P7DecodeGroups.get(id);
-        if (!decGroup && !encGroup && !f2p6Group && !f2p7Group)
+        if (!decGroup && !encGroup && !f2p6Group)
           return new Response("未找到分组", { status: 404 });
         const i = parseInt(idx);
-
-        if (f2p7Group) {
-          if (isNaN(i) || i >= f2p7Group.entries.length)
-            return new Response("索引无效", { status: 400 });
-          const fileName = f2p7Group.entries[i].name || "file.bin";
-          const hash = await computeFileHash(id, i);
-          fileRoutes.set(hash, { id, idx: i, kind: "f2p7-decode" });
-          return Response.redirect(
-            "/file/" + hash + "/" + encodeURIComponent(fileName),
-            302,
-          );
-        }
 
         if (f2p6Group) {
           if (isNaN(i) || i >= f2p6Group.entries.length)
@@ -462,8 +433,6 @@ self.addEventListener("fetch", async (event) => {
           return serveEncodeSegmentStream(route.id, route.idx);
         if (route.idx !== undefined && route.kind === "f2p6-decode")
           return serveF2P6DecodeStream(route.id, route.idx);
-        if (route.idx !== undefined && route.kind === "f2p7-decode")
-          return serveF2P7DecodeStream(route.id, route.idx);
         if (route.idx !== undefined)
           return serveGroupStream(route.id, route.idx);
         return serveStream(route.id);
@@ -874,194 +843,6 @@ async function serveGroupStream(id, idx, filename) {
   return new Response(stream, { headers });
 }
 
-// ── F2P7 解码流式响应 ──
-
-async function serveF2P7DecodeStream(id, idx) {
-  const group = pendingF2P7DecodeGroups.get(id);
-  if (!group) return new Response("任务不存在", { status: 404 });
-
-  const entry = group.entries[idx];
-  if (!entry) return new Response("索引无效", { status: 400 });
-
-  group.dispatched = (group.dispatched || 0) + 1;
-  if (group.dispatched >= group.entries.length) pendingF2P7DecodeGroups.delete(id);
-
-  const key = await group.keyPromise;
-  const indexInfo = {
-    key,
-    entries: group.entries,
-    dataInIndex: group.dataInIndex,
-    metaSize: group.indexMetaSize,
-    segSalt: group.indexSegSalt,
-    blob: group.indexBlob,
-  };
-  const dataSegments = group.dataSegments.map((s) => ({
-    segID: s.segID,
-    segSalt: s.segSalt,
-    dataSize: s.dataSize,
-    streamStart: F2P7_DATA_HEADER_SIZE,
-    streamBase: 0,
-    blob: s.blob,
-  }));
-
-  const fileSize = entry.size;
-  const headers = attachHdr();
-  headers.set("Content-Length", String(fileSize));
-
-  const gjId = id + "_" + idx;
-  const job = {
-    kind: "decode",
-    status: "running",
-    progress: 0,
-    currentFile: entry.name,
-    label: entry.name,
-    totalFiles: 1,
-    startedAt: Date.now(),
-  };
-  jobs.set(gjId, job);
-  postToClients({ type: "job-new", jobId: gjId, ...job });
-
-  const CHUNK = group.chunkSize || 4 * 1048576;
-  const stream = new ReadableStream({
-    async start(controller) {
-      postToClients({ type: "job-start", jobId: gjId });
-      try {
-        let offset = 0;
-        while (offset < fileSize && !job.cancelled) {
-          const take = Math.min(CHUNK, fileSize - offset);
-          const chunk = await extractFileDataRange7(
-            indexInfo,
-            dataSegments,
-            idx,
-            offset,
-            take,
-          );
-          if (job.cancelled) break;
-          if (chunk.length === 0) break;
-          controller.enqueue(chunk);
-          offset += chunk.length;
-          const pct = Math.min(100, Math.round((offset / fileSize) * 100));
-          if (pct !== job.progress) {
-            job.progress = pct;
-            postToClients({
-              type: "job-progress",
-              jobId: gjId,
-              progress: pct,
-              done: offset,
-              total: fileSize,
-              currentFile: entry.name,
-            });
-          }
-        }
-        if (!job.cancelled) {
-          controller.close();
-          job.status = "done";
-          job.progress = 100;
-          job.elapsed = Date.now() - job.startedAt;
-          postToClients({
-            type: "job-done",
-            jobId: gjId,
-            kind: "decode",
-            fileName: entry.name,
-            size: fileSize,
-            elapsed: job.elapsed,
-          });
-        }
-      } catch (e) {
-        controller.error(e);
-        job.status = "error";
-        job.error = e.message;
-        postToClients({ type: "job-error", jobId: gjId, error: e.message });
-      }
-    },
-    cancel() {
-      job.cancelled = true;
-      job.status = "cancelled";
-      postToClients({ type: "job-update", jobId: gjId, status: "cancelled" });
-    },
-  });
-
-  return new Response(stream, { headers });
-}
-
-// ── F2P6 解码准备 ──
-
-function handleF2P6DecodePrepare(event, msg) {
-  const {
-    id,
-    entries,
-    keyRaw,
-    indexBlob,
-    indexSegSalt,
-    dataInIndex,
-    indexDataPayloadOffset,
-    dataSegments,
-    chunkSize,
-  } = msg;
-  if (!id || !entries || !keyRaw || !indexBlob || !dataSegments) {
-    if (event.source)
-      event.source.postMessage({
-        type: "f2p6-decode-error",
-        id,
-        error: "参数不足",
-      });
-    return;
-  }
-
-  pendingF2P6DecodeGroups.set(id, {
-    entries,
-    keyRaw: new Uint8Array(keyRaw),
-    indexBlob,
-    indexSegSalt: new Uint8Array(indexSegSalt),
-    dataInIndex,
-    indexDataPayloadOffset,
-    dataSegments,
-    chunkSize,
-    dispatched: 0,
-  });
-
-  if (event.source) event.source.postMessage({ type: "f2p6-decode-ready", id });
-}
-
-// ── F2P7 解码准备 ──
-// 页面已解出 entries / key / 分卷映射，SW 只负责按需求区间流式解密。
-// key 以 raw 形式传来（必然 extractable），这里重新导入成用于 AES-CTR 的 CryptoKey。
-
-function handleF2P7DecodePrepare(event, msg) {
-  const { id, entries, keyRaw, indexSegSalt, indexBlob, indexMetaSize, dataInIndex, dataSegments, chunkSize } = msg;
-  if (!id || !entries || !keyRaw || !indexBlob || !indexSegSalt) {
-    if (event.source)
-      event.source.postMessage({ type: "f2p7-decode-error", id, error: "参数不足" });
-    return;
-  }
-
-  const keyPromise = crypto.subtle.importKey(
-    "raw",
-    new Uint8Array(keyRaw),
-    { name: "AES-CTR" },
-    false,
-    ["decrypt"],
-  );
-
-  pendingF2P7DecodeGroups.set(id, {
-    entries,
-    keyPromise,
-    indexSegSalt: new Uint8Array(indexSegSalt),
-    indexBlob,
-    indexMetaSize,
-    dataInIndex,
-    dataSegments: (dataSegments || []).map((s) => ({
-      segID: s.segID,
-      segSalt: new Uint8Array(s.segSalt),
-      dataSize: s.dataSize,
-      blob: s.blob,
-    })),
-    chunkSize: chunkSize || 4 * 1048576,
-    dispatched: 0,
-  });
-
-  if (event.source) event.source.postMessage({ type: "f2p7-decode-ready", id });
-}
 
 // ═══════════════════════════════════════════════
 // F2P6 编码处理
@@ -1071,8 +852,7 @@ function handleF2P7DecodePrepare(event, msg) {
  * 处理 F2P6 编码请求
  */
 async function runEncode(event, msg) {
-  const { files, password, targetBmpSize, chunkSize, jobId, format } = msg;
-  const useF2P7 = format !== "f2p6";
+  const { files, password, targetBmpSize, chunkSize, jobId } = msg;
   if (!files || !files.length) {
     if (event.source)
       event.source.postMessage({
@@ -1085,52 +865,38 @@ async function runEncode(event, msg) {
 
   try {
     const specs = files.map((f) => ({ name: f.name, size: f.size }));
-    const segInfo = useF2P7
-      ? precomputeSegments7(specs, targetBmpSize)
-      : precomputeSegments(specs, targetBmpSize);
+    const segInfo = precomputeSegments(specs, targetBmpSize);
 
     const startedAt = Date.now();
-    let params;
-    if (useF2P7) {
-      params = await prepareEncodeParams7(specs, password, segInfo);
-      params.fileIndex = buildFileIndex7(files);
-    } else {
-      const segSalt = crypto.getRandomValues(new Uint8Array(16));
-      const iter = 10000;
-      const encKey = await deriveEncKey(password, segSalt, iter);
-      const indexSalt = crypto.getRandomValues(new Uint8Array(16));
+    const segSalt = crypto.getRandomValues(new Uint8Array(16));
+    const iter = 10000;
+    const encKey = await deriveEncKey(password, segSalt, iter);
+    const indexSalt = crypto.getRandomValues(new Uint8Array(16));
 
-      // 预计算 encMagic 和 fileEntries，供 encodeIndexSegment 复用
-      const emFull = await aesEncrypt(
-        new Uint8Array([0x46, 0x32, 0x50, 0x36]),
-        encKey,
-        segSalt,
-        0,
-        128,
-      );
-      params = {
-        encKey,
-        segSalt,
-        iter,
-        indexSalt,
-        encMagic: emFull.subarray(0, 4),
-        fileEntries: buildFileEntriesFromFiles(files, segInfo.nameBufs),
-      };
-    }
+    // 预计算 encMagic 和 fileEntries，供 encodeIndexSegment 复用
+    const emFull = await aesEncrypt(
+      new Uint8Array([0x46, 0x32, 0x50, 0x36]),
+      encKey,
+      segSalt,
+      0,
+      128,
+    );
 
     jobs.set(jobId, {
       kind: "encode",
-      format: useF2P7 ? "f2p7" : "f2p6",
       files,
       password,
       targetBmpSize,
-      // F2P6 的 chunkSize 单位是 KB，F2P7 内部一律字节；
-      // F2P7 不需要 64KB 级粒度，低于 1MB 一律抬到 1MB。
-      chunkSize: useF2P7
-        ? Math.max(1024, chunkSize || 4096) * 1024
-        : chunkSize,
+      // 编码器的 chunkSize 单位是字节，低于 1MB 一律抬到 1MB
+      chunkSize: Math.max(1024, chunkSize || 4096) * 1024,
       segInfo,
-      ...params,
+      encKey,
+      segSalt,
+      iter,
+      indexSalt,
+      encMagic: emFull.subarray(0, 4),
+      fileEntries: buildFileEntriesFromFiles(files, segInfo.nameBufs),
+      fileIndex: buildFileIndex(files),
       status: "running",
       progress: 0,
       cancelled: false,
@@ -1230,8 +996,7 @@ async function serveEncodeSegmentStream(id, idx) {
 
   const stream = await streamPromise;
 
-  const totalSize =
-    54 + (job.format === "f2p7" ? 0 : 8) + segInfo.payloadSize;
+  const totalSize = 54 + 8 + segInfo.payloadSize;
   const headers = new Headers({
     "Content-Type": "image/bmp",
     "Content-Disposition": 'attachment; filename="' + fileName + '"',
@@ -1335,31 +1100,15 @@ async function encodeSegmentsSequentially(id) {
           }
 
           if (segInfo.segID === 0) {
-            if (job.format === "f2p7") {
-              const ok = await encodeIndexSegment7(segInfo, job, push, {
-                onProgress: reportProgress,
-                isCancelled,
-              });
-              if (ok) closeStream();
-            } else {
-              await encodeIndexSegment(segInfo, job, push, closeStream, {
-                onProgress: reportProgress,
-                isCancelled,
-              });
-            }
+            await encodeIndexSegment(segInfo, job, push, closeStream, {
+              onProgress: reportProgress,
+              isCancelled,
+            });
           } else {
-            if (job.format === "f2p7") {
-              const ok = await encodeDataSegment7(segInfo, job, push, {
-                onProgress: reportProgress,
-                isCancelled,
-              });
-              if (ok) closeStream();
-            } else {
-              await encodeDataSegment(segInfo, job, push, closeStream, {
-                onProgress: reportProgress,
-                isCancelled,
-              });
-            }
+            await encodeDataSegment(segInfo, job, push, closeStream, {
+              onProgress: reportProgress,
+              isCancelled,
+            });
           }
 
           // 编码函数可能因取消提前返回（不抛异常），检测后错误终止流

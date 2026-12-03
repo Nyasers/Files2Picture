@@ -12,7 +12,6 @@ import {
   F2P4,
   F2P5,
   F2P6,
-  F2P7,
 } from "./f2p-core.js";
 import { decodeF2P1 } from "./coders/f2p1-decode.js";
 import { decodeF2P2 } from "./coders/f2p2-decode.js";
@@ -29,15 +28,6 @@ export {
   extractFileDataRange,
 } from "./coders/f2p6-decode.js";
 
-// F2P7
-export {
-  readF2P7Header,
-  decodeIndexSegment7,
-  verifyDataSegment7,
-  extractFileData7,
-  extractFileDataRange7,
-} from "./coders/f2p7-decode.js";
-
 // ── 快速检测 ──
 
 export async function quickDetect(file) {
@@ -53,7 +43,6 @@ export async function quickDetect(file) {
       [F2P4]: "F2P4",
       [F2P5]: "F2P5",
       [F2P6]: "F2P6",
-      [F2P7]: "F2P7",
     };
     if (names[marker]) return "BMP · " + m.bpp + "-bit · " + names[marker];
 
