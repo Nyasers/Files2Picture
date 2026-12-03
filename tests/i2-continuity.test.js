@@ -5,9 +5,11 @@
 //       字节，无空洞、无重叠、无重排。
 // 附：rows 的字节数恒等于 pds，tail 恒等于 tailSize。
 //
-// 已知反例 F1：当 payload 在像素区内就写完（payloadSize < pds）、且停在一个
-// 未对齐像素（payloadSize % 4 != 0）、且刚好在行首（floor(payloadSize/4) % k == 0）
-// 时，pad() 的 `col > 0` 判据为假，那一部分行永远不被 flush，字节丢失。
+// F1（已修复）：曾当 payload 在像素区内就写完（payloadSize < pds）、停在未对齐像素
+// （payloadSize % 4 != 0）、且刚好在行首（floor(payloadSize/4) % k == 0）时，
+// pad() 的 `col > 0` 判据为假，那一部分行永远不被 flush，字节丢失。
+// 修复点 src/lib/f2p-core.js：引入 rowDirty 标志（像素区写入时置位、flushRow 时清零），
+// pad() 改用 `rowDirty && onRow`。回归用例 I2.F1 / F1a / F1b / F1c。
 // ═══════════════════════════════════════════════
 "use strict";
 
@@ -38,13 +40,17 @@ async function run(payloadSize, chunks) {
 }
 
 /**
- * F1 触发判据（由代码路径推出，不是拟合出来的）：
+ * F1 的**历史**触发判据（描述修复前的 `col > 0` 判据为何失效）：
  *   1. payload 在像素区内就写完 —— payloadSize < pds
  *   2. 停在未对齐像素          —— payloadSize % 4 != 0
  *   3. 恰好停在行首            —— floor(payloadSize/4) % k == 0
- * 满足三条时 col == 0 但 rowBuf 里有脏数据，pad() 的 `col > 0` 判据漏掉它。
+ * 满足三条时 col == 0 但 rowBuf 里有脏数据，旧判据漏掉它。
+ *
+ * F1 已修复（pad 改用 rowDirty），此函数现在只用于：
+ *   - 在正向用例里挑选"曾经会失败"的参数；
+ *   - 钉住历史触发集合，防止有人把 pad 改回 `col > 0` 而无人察觉。
  */
-export function isF1Case(payloadSize) {
+export function wasF1Case(payloadSize) {
   const g = expectGeometry(payloadSize);
   return (
     payloadSize < g.pds &&
@@ -67,7 +73,7 @@ function chop(payload, rng, maxChunk = 64) {
 
 test("I2.a 随机分片写入：拼接后与输入逐字节相同", async () => {
   const rng = new Rng(0x2a01);
-  const sizes = boundaryPayloadSizes(14).filter((p) => !isF1Case(p));
+  const sizes = boundaryPayloadSizes(14);
   let checked = 0;
   for (const payloadSize of sizes) {
     checked++;
@@ -110,7 +116,6 @@ test("I2.c 整块一次写入（最简路径）", async () => {
   const rng = new Rng(0x2a03);
   const bad = [];
   for (const payloadSize of boundaryPayloadSizes(14)) {
-    if (isF1Case(payloadSize)) continue;
     const payload = rng.bytes(payloadSize);
     const { stream } = await run(payloadSize, [payload]);
     if (!eqBytes(stream.subarray(0, payloadSize), payload)) {
@@ -125,7 +130,6 @@ test("I2.d 分片边界与像素边界交叉（1B / 3B / 4B / 5B 分片）", asy
   const rng = new Rng(0x2a04);
   for (const step of [1, 3, 4, 5, 7, 16]) {
     for (const payloadSize of [64, 65, 100, 127, 128, 129, 256]) {
-      if (isF1Case(payloadSize)) continue;
       const payload = rng.bytes(payloadSize);
       const parts = [];
       for (let i = 0; i < payload.length; i += step) {
@@ -145,7 +149,6 @@ test("I2.e 写入超过 payloadSize 的字节必须被静默丢弃（不污染�
   const rng = new Rng(0x2a05);
   for (const payloadSize of [64, 100, 128]) {
     const g = expectGeometry(payloadSize);
-    if (isF1Case(payloadSize)) continue;
     const payload = rng.bytes(payloadSize);
     const extra = rng.bytes(50);
     const { stream } = await run(payloadSize, [payload, extra]);
@@ -165,7 +168,6 @@ test("I2.f pad() 可重复调用不产生重复行", async () => {
   const rng = new Rng(0x2a06);
   for (const payloadSize of [64, 100, 128]) {
     const g = expectGeometry(payloadSize);
-    if (isF1Case(payloadSize)) continue;
     const rows = [];
     const bmp = buildBMPStream(payloadSize, (r) => rows.push(r));
     bmp.wChunk(rng.bytes(payloadSize));
@@ -183,7 +185,6 @@ test("I2.f pad() 可重复调用不产生重复行", async () => {
 test("I2.G 分片长度不影响结果（同一 payload 多种切法结果一致）", async () => {
   const rng = new Rng(0x2a07);
   for (const payloadSize of [64, 100, 128, 200]) {
-    if (isF1Case(payloadSize)) continue;
     const payload = rng.bytes(payloadSize);
     const ref = (await run(payloadSize, [payload])).stream;
     for (const step of [1, 2, 3, 7, 16, 63]) {
@@ -199,69 +200,116 @@ test("I2.G 分片长度不影响结果（同一 payload 多种切法结果一致
   }
 });
 
-// ── F1：已知反例 ──────────────────────────────────
+// ── F1：已修复（pad() 用 rowDirty 判据）─────────────
 
-test("I2.F1 pad() 在部分行且 col==0 时丢弃 payload 字节", async () => {
-  // 穷举 0..400，确认落点集合恰为 {1,2,3,9,10,11}
+test("I2.F1 pad() 必须 flush 未对齐的残缺行（原 6 个落点）", async () => {
+  // F1 修复前：payloadSize ∈ {1,2,3,9,10,11} 时 pad() 的 `col > 0` 判据漏掉
+  // "col 已归零但 rowBuf 有脏字节" 的部分行，流长度对、内容错。
+  // 修复后：这 6 个 payloadSize 的整段必须与输入逐字节一致。
+  const F1_CASES = [1, 2, 3, 9, 10, 11];
+
+  for (const payloadSize of F1_CASES) {
+    const payload = new Uint8Array(payloadSize);
+    for (let i = 0; i < payloadSize; i++) payload[i] = 0xa0 + i;
+    const { stream, rows, tail } = await run(payloadSize, [payload]);
+    const g = expectGeometry(payloadSize);
+
+    assert.equal(stream.length, g.ps, "payloadSize=" + payloadSize + " 流长度应为 ps=" + g.ps);
+    assert.equal(
+      rows.reduce((s, r) => s + r.length, 0),
+      g.pds,
+      "payloadSize=" + payloadSize + " rows 总长应为 pds=" + g.pds,
+    );
+    assert.equal(tail.length, g.tailSize, "payloadSize=" + payloadSize + " 尾巴长度");
+    assert.ok(
+      eqBytes(stream.subarray(0, payloadSize), payload),
+      "payloadSize=" + payloadSize + " 整段与输入不符 @" +
+        firstDiff(stream.subarray(0, payloadSize), payload) +
+        " got=" + hex(stream.subarray(0, payloadSize), 16) +
+        " want=" + hex(payload, 16),
+    );
+  }
+
+  // 最小复现原样固定：payloadSize=1 时流首字节必须是 0xa0（修复前是 0x00）
+  const { stream } = await run(1, [new Uint8Array([0xa0])]);
+  assert.equal(stream.length, 9, "流长度 ps=9");
+  assert.equal(stream[0], 0xa0, "像素区首字节必须为 0xa0（修复前为 0x00）");
+  assert.equal(stream[1], 0x00, "未写入的像素字节应为 0");
+});
+
+test("I2.F1a 穷举 0..400：任何 payloadSize 都不得丢字节", async () => {
+  // 这条把 F1 的完整射程钉住：不再只测 6 个已知落点，
+  // 而是穷举确认修复对**所有** payloadSize 都成立。
   const hits = [];
   for (let payloadSize = 0; payloadSize <= 400; payloadSize++) {
     const payload = new Uint8Array(payloadSize);
     for (let i = 0; i < payloadSize; i++) payload[i] = (i * 7 + 0x33) & 0xff;
     const { stream } = await run(payloadSize, [payload]);
-    if (!eqBytes(stream.subarray(0, payloadSize), payload)) {
+    const got = stream.subarray(0, payloadSize);
+    if (!eqBytes(got, payload)) {
       const g = expectGeometry(payloadSize);
       hits.push({
         payloadSize,
         k: g.k,
         ps: g.ps,
         pds: g.pds,
-        lost: payloadSize - stream.subarray(0, payloadSize).findIndex((b, i) => b !== payload[i]),
+        diff: firstDiff(got, payload),
       });
     }
   }
+  assert.deepEqual(hits, [], "仍有 payloadSize 丢字节: " + JSON.stringify(hits.slice(0, 10)));
+});
 
-  knownBug(
-    "F1",
-    hits.length === 0,
-    "pad() 丢字节的 payloadSize = " +
-      JSON.stringify(hits.map((h) => h.payloadSize)) +
-      "（均为 payload 停在未对齐像素且 col==0，pad() 的 col>0 判据漏 flush 部分行）",
-  );
-
-  if (hits.length) {
-    // 把最小复现固定住：长度对、内容错，这是最阴险的形态
-    assert.deepEqual(
-      hits.map((h) => h.payloadSize),
-      [1, 2, 3, 9, 10, 11],
-      "落点集合变了，需重新推导 F1 判据",
+test("I2.F1c 修复不得误 flush 尾巴区（bp 进入尾巴后 rowDirty 不置位）", async () => {
+  // 用户点名的陷阱：bp 已到 ps（尾巴区）时不能误 flush。
+  // 用 tailSize 很大的用例：payloadSize 小、ps 远小于 pds 时尾巴最长。
+  for (const payloadSize of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]) {
+    const g = expectGeometry(payloadSize);
+    const payload = new Uint8Array(payloadSize);
+    for (let i = 0; i < payloadSize; i++) payload[i] = 0xc0 + i;
+    const { stream, rows, tail } = await run(payloadSize, [payload]);
+    // 行数必须恰为 h（不多不少）
+    assert.equal(
+      rows.length,
+      g.h,
+      "payloadSize=" + payloadSize + " 行数应为 h=" + g.h + "，实际 " + rows.length +
+        "（多出来说明尾巴区被误 flush）",
     );
-    const { stream, rows, tail } = await run(1, [new Uint8Array([0xa0])]);
-    assert.equal(stream.length, 9, "流长度仍为 ps=9 —— 长度对");
-    assert.equal(rows.reduce((s, r) => s + r.length, 0), 4, "只推了 1 整行 4B");
-    assert.equal(tail.length, 5, "尾巴 5B");
-    assert.equal(stream[0], 0x00, "像素区首字节为 0x00（未写入），期望 0xa0 —— 内容错");
+    assert.equal(tail.length, g.tailSize, "payloadSize=" + payloadSize + " 尾巴长度");
+    assert.equal(stream.length, g.ps, "payloadSize=" + payloadSize + " 流长度");
+    // 尾巴区的内容必须原样出现在流末尾
+    assert.ok(
+      eqBytes(stream.subarray(g.pds), tail),
+      "payloadSize=" + payloadSize + " 流末尾应为尾巴",
+    );
   }
 });
 
-test("I2.F1b F2P6 主路径不可达该缺陷（payloadSize 下界为 33）", async () => {
-  // 索引卷 payloadSize >= 68，数据卷 >= 33。
-  // 触发需要 payloadSize < pds 且 payloadSize % 4 != 0，
-  // 而 F2P6 的最小 payloadSize=33：ps=41, k=3, pds=36，33 < 36 成立，
-  // 但 33 % 4 = 1 != 0，floor(33/4)=8，8 % 3 = 2 != 0 → 不触发。
-  assert.equal(isF1Case(33), false, "payloadSize=33 不应触发 F1");
-  assert.equal(isF1Case(68), false, "payloadSize=68 不应触发 F1");
+test("I2.F1b 钉住历史触发集合（防止 pad 判据被改回 col > 0）", async () => {
+  // F1 已修复，但这条保留：它把"旧判据在哪些参数下会失效"写死。
+  // 若有人把 pad() 改回 `col > 0`，I2.F1 会红；这条则说明为什么是那 6 个参数。
+  //
+  // 旧判据失效条件：payload 在像素区内写完 (payloadSize < pds)、
+  // 停在未对齐像素 (payloadSize % 4 != 0)、恰好停在行首 (floor(payloadSize/4) % k == 0)。
+  assert.equal(wasF1Case(33), false, "payloadSize=33（F2P6 数据卷下界）不属历史触发集合");
+  assert.equal(wasF1Case(68), false, "payloadSize=68（F2P6 索引卷下界）不属历史触发集合");
 
-  // 触发区上界：穷举确认最大触发 payloadSize
   let maxHit = -1;
-  for (let p = 0; p <= 2000; p++) if (isF1Case(p)) maxHit = p;
-  assert.equal(
-    maxHit,
-    11,
-    "F1 的最大触发 payloadSize 应为 11；若变了，可达性结论需重算",
-  );
+  for (let p = 0; p <= 2000; p++) if (wasF1Case(p)) maxHit = p;
+  assert.equal(maxHit, 11, "历史触发集合的最大 payloadSize 应为 11");
 
-  // 交叉验证：判据推出的集合必须与穷举实测集合一致
   const predicted = [];
-  for (let p = 0; p <= 400; p++) if (isF1Case(p)) predicted.push(p);
-  assert.deepEqual(predicted, [1, 2, 3, 9, 10, 11], "判据与实测不符");
+  for (let p = 0; p <= 400; p++) if (wasF1Case(p)) predicted.push(p);
+  assert.deepEqual(predicted, [1, 2, 3, 9, 10, 11], "历史触发集合应为 {1,2,3,9,10,11}");
+
+  // 反向确认：这 6 个参数在**修复后**确实不再丢字节（与 I2.F1 互补）
+  for (const p of predicted) {
+    const payload = new Uint8Array(p);
+    for (let i = 0; i < p; i++) payload[i] = 0x5a ^ i;
+    const { stream } = await run(p, [payload]);
+    assert.ok(
+      eqBytes(stream.subarray(0, p), payload),
+      "历史触发参数 payloadSize=" + p + " 修复后仍丢字节",
+    );
+  }
 });

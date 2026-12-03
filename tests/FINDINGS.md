@@ -32,54 +32,51 @@ node --test tests/
 
 ## 1. 实际运行输出摘要
 
-### 默认模式（`node --test tests/`，`F2P_FUZZ_N=10000`）— F4/F5 修复后
+### 默认模式（`node --test tests/`，`F2P_FUZZ_N=200`）— F1/F3/F4/F5 全部修复后
 
 ```
-ℹ tests 98
+ℹ tests 101
 ℹ suites 0
-ℹ pass 98
+ℹ pass 101
 ℹ fail 0
 ℹ cancelled 0
 ℹ skipped 0
 ℹ todo 0
-ℹ duration_ms 59619.7655
+ℹ duration_ms 5266.4476
 
-[fuzz] 执行 9992 组（拒绝 8 组 target 过小），多分卷 2795 组，
-       0 文件 1680 组，最大分卷数 332，累计产出 254330628 字节
+[fuzz] 执行 200 组（拒绝 0 组 target 过小），多分卷 67 组，
+       0 文件 40 组，最大分卷数 274，累计产出 5522303 字节
 ```
 
-98 个用例全部通过。其中 4 个仍是**未修缺陷的钉桩**（`I2.F1` / `I8.F6` /
-`I9.a` / `I10.F3`，另 `I10.F3b` 是 F3 的多文件变体）——它们在默认模式下断言
-"缺陷确实存在"，因此套件为绿；一旦有人修好对应缺陷，会立刻变红并指向本文件。
+101 个用例全部通过。其中 2 个仍是**未修缺陷的钉桩**（`I8.F6` / `I9.a`）——
+它们在默认模式下断言"缺陷确实存在"，因此套件为绿；一旦有人修好会立刻变红。
 
-`I7.F4`–`I7.F4d` 与 `I8.F5`–`I8.F5c` 已从钉桩改为**正向断言**（缺陷已修）。
+已从钉桩改为**正向断言**的：`I2.F1`–`F1c`（F1）、`I7.F4`–`F4d`（F4）、
+`I8.F5`–`F5c`（F5）、`I10.F3`–`F3b`（F3）。
 
-### 严格模式（`F2P_EXPECT_BUGS=0`，`F2P_FUZZ_N=200`）— F4/F5 修复后
+### 严格模式（`F2P_EXPECT_BUGS=0`，`F2P_FUZZ_N=200`）— F1/F3/F4/F5 全部修复后
 
 ```
-ℹ tests 98
-ℹ pass 93
-ℹ fail 5
+ℹ tests 101
+ℹ pass 99
+ℹ fail 2
 ```
 
-失败的**恰好**是仍未修复的 F1 / F2 / F3 / F3b / F6 这 5 条：
+失败的**恰好**是仍未修复的两条：
 
-| 用例 | 缺陷 |
-| --- | --- |
-| `I2.F1` | pad() 丢字节（F2P6 主路径不可达） |
-| `I8.F6` | 无完整性校验（设计边界） |
-| `I9.a` | 8B 字段 [lo][lo]（F2） |
-| `I10.F3` | nameLen 截断（F3） |
-| `I10.F3b` | nameLen 截断的多文件变体（F3b） |
+| 用例 | 缺陷 | 说明 |
+| --- | --- | --- |
+| `I8.F6` | 无完整性校验 | **设计边界，保持原样**（需格式版本号才能加 MAC） |
+| `I9.a` | 8B 字段 `[lo][lo]`（F2） | 本次范围外，需两侧同改 + 版本迁移 |
 
-F4 与 F5 不再出现在失败列表里 —— 修复生效。
+F1、F3、F4、F5 都不再出现在失败列表里 —— 修复生效。
 
 ### 各文件独立运行
 
 | 文件 | 用例 | 结果 |
 | --- | --- | --- |
 | `i1-geometry.test.js` | 8 | 8 通过 |
-| `i2-continuity.test.js` | 9 | 9 通过（含 F1 钉桩） |
+| `i2-continuity.test.js` | 11 | 11 通过（F1 已改正向断言） |
 | `i3-roundtrip.test.js` | 9 | 9 通过 |
 | `i4-extract-paths.test.js` | 8 | 8 通过 |
 | `i5-ctr-continuity.test.js` | 6 | 6 通过 |
@@ -87,11 +84,11 @@ F4 与 F5 不再出现在失败列表里 —— 修复生效。
 | `i7-segment-map.test.js` | 12 | 12 通过（F4 已改正向断言） |
 | `i8-auth.test.js` | 14 | 14 通过（F5 已改正向断言；F6 仍钉桩） |
 | `i9-field-width.test.js` | 5 | 5 通过（含 F2 钉桩） |
-| `i10-name-length.test.js` | 6 | 6 通过（含 F3/F3b 钉桩） |
+| `i10-name-length.test.js` | 7 | 7 通过（F3 已改正向断言） |
 | `i11-segment-size.test.js` | 9 | 9 通过 |
 | `fuzz.test.js` | 5 | 5 通过 |
 
-合计 98 个用例（I1–I11 共 93 + fuzz 5）。
+合计 101 个用例（I1–I11 共 96 + fuzz 5）。
 
 ---
 
@@ -100,7 +97,7 @@ F4 与 F5 不再出现在失败列表里 —— 修复生效。
 | 编号 | 命题 | 结论 |
 | --- | --- | --- |
 | I1 | BMP 几何自洽（`bfSize = 54+4k²`，`fs = 54+8+payloadSize`，k 取最大） | **实测通过** |
-| I2 | 像素区 + 尾巴拼接 == 写入的 payload，无空洞无重叠 | **反例 F1**（F2P6 主路径不可达） |
+| I2 | 像素区 + 尾巴拼接 == 写入的 payload，无空洞无重叠 | ~~反例 F1~~ **已修复** → 实测通过（`I2.F1`–`F1c`） |
 | I3 | 任意文件集 + 密码往返逐字节相同 | **实测通过**（9992 组 fuzz + 全部边界） |
 | I4 | `extractFileData` 与 `extractFileDataRange` 同区间输出一致 | **实测通过**（HISTORY.md 那次 globalOffset bug 已被 `I4.F` 守住） |
 | I5 | 同分卷内 `blockOff = 1 + floor(offset/16)`，chunk 拼接 == 一次性加密 | **实测通过**（前提 CHUNK%16==0 已被 `I5.C` 固定住） |
@@ -108,16 +105,22 @@ F4 与 F5 不再出现在失败列表里 —— 修复生效。
 | I7 | `buildSegmentMap` 连续覆盖全部数据，无重叠无空洞 | ~~反例 F4~~ **已修复** → 实测通过（`I7.F4`–`F4d`） |
 | I8 | 密码错误必须失败；encMagic 校验；异批分卷拒绝 | 认证层面**实测通过**；~~反例 F5~~ **已修复**（`I8.F5`–`F5c`）；**反例 F6**（无完整性校验，设计边界） |
 | I9 | 8 字节字段 Big-Endian 编解码一致 | **反例 F2** |
-| I10 | `nameLen` 16-bit 域能表示实际名称长度 | **反例 F3** |
+| I10 | `nameLen` 16-bit 域能表示实际名称长度 | ~~反例 F3~~ **已修复** → 实测通过（`I10.F3`–`F3b`） |
 | I11 | 分卷字节数 == `54 + 8 + payloadSize`，`closeStream` 必调 | **实测通过** |
 
 ---
 
 ## 3. 反例详情
 
-### F1 — `buildBMPStream.pad()` 丢弃部分行
+### F1 — `buildBMPStream.pad()` 丢弃部分行 · ✅ 已修复
 
-**位置**：`src/lib/f2p-core.js:270`（`if (col > 0 && onRow) {`）
+> **状态：已修复。** 修复点 `src/lib/f2p-core.js`（`buildBMPStream` 内引入 `rowDirty` 标志）。
+> 回归用例：`I2.F1` / `I2.F1a` / `I2.F1b` / `I2.F1c`。
+> 修复内容：`rowDirty` 在像素区写入时置位、`flushRow()` 时清零；`pad()` 判据由
+> `col > 0` 改为 `rowDirty`，并在 flush 后清零以保证幂等。
+> 关键：**不能**用 `bp % BPP !== 0` 代替 —— `bp` 进入尾巴区后取模同样非零，会误 flush 空行。
+
+**修复前位置**：`src/lib/f2p-core.js:270`（`if (col > 0 && onRow) {`）
 
 **触发条件**（由代码路径推出，非拟合）：
 1. payload 在像素区内就写完 —— `payloadSize < pds`
@@ -144,13 +147,24 @@ await bmp.flushAll();
 **完整落点集合**（穷举 0..400 实测）：`payloadSize ∈ {1, 2, 3, 9, 10, 11}`。
 
 **可达性**：F2P6 的 `payloadSize` 下界是 33（数据卷 `32+1`）与 68（索引卷 `36+32`）。
-`isF1Case(33) === false`、`isF1Case(68) === false`，触发区上界为 11。
+`wasF1Case(33) === false`、`wasF1Case(68) === false`，触发区上界为 11。
 **因此 F2P6 主路径不可达**，但 `buildBMPStream` 是 F2P1–F2P5 共用的，
 且任何未来把 payload 下界调低的改动都会踩中。`I2.F1b` 把这个边界钉住了。
 
-**建议修复**：`pad()` 的部分行判据改为看 `bp % BPP !== 0 || rowIdx === 0 && ...`，
-更直接的是记录"本行已写入字节数" `rowBytes = bp - rowIdx * rb`，
-把 `col > 0` 换成 `rowBytes > 0`。
+**修复后的行为**：
+
+```js
+const rows = [];
+const bmp = buildBMPStream(1, (r) => rows.push(r));
+bmp.wChunk(new Uint8Array([0xa0]));
+const tail = bmp.pad();
+await bmp.flushAll();
+// rows[0] === [0xa0,0,0,0]，流首字节 0xa0 ✓
+```
+
+**为什么不用 `bp % BPP !== 0`**：`bp` 进入尾巴区后（`bp >= pds`）取模同样非零，
+会把一个"从未写入像素"的空行也 flush 出去，导致行数超过 `h`。
+`I2.F1c` 专门测这一点（`payloadSize ∈ 0..11` 时 `rows.length` 必须恰为 `h`）。
 
 ---
 
@@ -190,9 +204,14 @@ buildFileEntriesFromFiles([{ name: "a", size: 1 }]).subarray(2, 10)
 
 ---
 
-### F3 — `nameLen` 2 字节字段截断导致文件列表错位
+### F3 — `nameLen` 2 字节字段截断导致文件列表错位 · ✅ 已修复
 
-**位置**：写入 `src/lib/coders/f2p6-encode.js:347-348`
+> **状态：已修复。** 修复点 `src/lib/coders/f2p6-encode.js:338-350`
+> （`buildFileEntriesFromFiles` 在分配缓冲区之前校验）。
+> 回归用例：`I10.F3` / `I10.F3a` / `I10.F3b`。**解码侧未改动，旧文件不受影响。**
+> 修复内容：`nl > 0xffff` 时 `throw Error("文件名过长: 第 i 个文件 ... UTF-8 长度为 N 字节，上限 65535 字节")`。
+
+**修复前位置**：写入 `src/lib/coders/f2p6-encode.js:347-348`
 
 ```js
 buf[off++] = (nl >>> 8) & 0xff;
@@ -221,9 +240,16 @@ nameLen 字段 = 70000 & 0xffff = 4464
 **可达性**：浏览器 `File.name` 在多数平台上限远小于 65535，
 但用户拖入深层路径或构造的 `File` 对象可以超过。属于边界但真实。
 
-**建议修复**：写入前检查 `nl > 0xffff` 并抛错（或把 `nameLen` 扩到 4 字节，
-但那需要格式版本号）。最小改动是在 `buildFileEntriesFromFiles` 里加
-`if (nl > 0xffff) throw Error(...)`。
+**修复后的行为**：
+
+```js
+buildFileEntriesFromFiles([{ name: "x".repeat(70000), size: 10 }]);
+// Error: 文件名过长: 第 0 个文件 "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+//        的 UTF-8 长度为 70000 字节，上限 65535 字节（2 字节 nameLen 字段）
+```
+
+检查放在 `new Uint8Array(total)` **之前**，避免先分配几十 MB 再抛错。
+精确边界：65535 通过、65536 拒绝（`I10.F3a`）。
 
 ---
 
@@ -416,20 +442,28 @@ partial 位、`bits || 128` 归一化（注意：负数 clamp 到 1，不是 128
 | P0 | F5 静默截断 | **✅ 已修复** | `f2p6-decode.js` 两处判短改为 `throw`（+15 行）。回归：`I8.F5`/`F5b`/`F5c` |
 | P0 | F4 重复 segID | **✅ 已修复** | `buildSegmentMap` 加 segID 重复/断号/0 校验（+27 行）。回归：`I7.F4`/`F4b`/`F4c`/`F4d` |
 | P1 | F2 8B 字段 | 待修 | 当前能跑是因为两侧同错；任何单侧修正都会毁掉全部旧文件，需版本迁移 |
-| P2 | F3 nameLen 截断 | 待修 | 边界但可构造；`buildFileEntriesFromFiles` 加 1 行检查即可 |
-| P3 | F1 pad() 丢字节 | 待修 | F2P6 不可达，但 `buildBMPStream` 是 F2P1–F2P5 共用函数 |
+| P2 | F3 nameLen 截断 | **✅ 已修复** | `buildFileEntriesFromFiles` 分配前校验（+11 行）。回归：`I10.F3`/`F3a`/`F3b` |
+| P3 | F1 pad() 丢字节 | **✅ 已修复** | `buildBMPStream` 引入 `rowDirty` 标志（+4/−2 行）。回归：`I2.F1`/`F1a`/`F1b`/`F1c` |
 | — | F6 无完整性校验 | 设计边界 | 非缺陷；建议写进 README |
 
-### F4/F5 修复点（精确到行）
+### 全部修复点（精确到行）
 
 | 缺陷 | 文件:行 | 改动 |
 | --- | --- | --- |
 | F4 | `src/lib/coders/f2p6-decode.js:218-244` | `buildSegmentMap`：`sortedSegs` 之后、`let cum = dataInIndex` 之前插入 segID 校验 |
 | F5（全量） | `src/lib/coders/f2p6-decode.js:347-357` | `extractFileData`：`return written < entry.size ? ... : result` → `if (written < entry.size) throw` + `return result` |
 | F5（区间） | `src/lib/coders/f2p6-decode.js:400-410` | `extractFileDataRange`：同上，消息带 `rangeStart+readLen` |
+| F3 | `src/lib/coders/f2p6-encode.js:338-350` | `buildFileEntriesFromFiles`：`new Uint8Array(total)` 之前遍历校验 `nl > 0xffff` 并 `throw` |
+| F1 | `src/lib/f2p-core.js:189-192` | 声明 `let rowDirty = false;`（含注释说明为何不能用 `col` / `bp % BPP`） |
+| F1 | `src/lib/f2p-core.js:204` | `flushRow()` 内 `rowDirty = false;` |
+| F1 | `src/lib/f2p-core.js:237` | `wChunk` 像素区分支末尾 `rowDirty = true;` |
+| F1 | `src/lib/f2p-core.js:274-282` | `pad()` 判据 `col > 0` → `rowDirty`，flush 后 `rowDirty = false` |
 
-`git diff --stat -- src/` 结果：`1 file changed, 43 insertions(+), 2 deletions(-)`，
-全部落在 `f2p6-decode.js` 的这两个函数内，其余 `src/` 未动。
+累计 `git diff --stat -- src/`（相对 `8317cc6`）：4 个文件、+64/−4 行，
+全部落在 `f2p6-decode.js` / `f2p6-encode.js` / `f2p-core.js` 的上述函数内。
+
+本轮（F1 + F3）单独看：`2 files changed, 21 insertions(+), 2 deletions(-)`，
+只涉及 `f2p-core.js` 与 `f2p6-encode.js`。
 
 ---
 
@@ -439,10 +473,10 @@ partial 位、`bits || 128` 归一化（注意：负数 clamp 到 1，不是 128
 $env:PATH = "E:\Dev\fnm\node-versions\v26.13.1\installation;" + $env:PATH
 $env:NODE_OPTIONS = "--test-isolation=none"
 
-# 默认模式：98/98 通过（F4/F5 已修，其余缺陷被钉桩）
+# 默认模式：101/101 通过（F1/F3/F4/F5 已修，仅 F2/F6 仍被钉桩）
 node --test tests/
 
-# 严格模式：93 通过 / 5 失败，失败的是仍未修的 F1 / F2 / F3 / F3b / F6
+# 严格模式：99 通过 / 2 失败，只剩 F2（I9.a）与 F6（I8.F6）
 $env:F2P_EXPECT_BUGS = "0"
 $env:F2P_FUZZ_N = "200"
 node --test tests/

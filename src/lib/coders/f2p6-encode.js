@@ -337,6 +337,17 @@ export async function readFileDataRange(files, offset, length) {
  */
 export function buildFileEntriesFromFiles(files, nameBufs) {
   const nbArr = nameBufs || files.map((f) => new TextEncoder().encode(f.name));
+  // nameLen 是 2 字节字段，写不下就必须拒绝：截断后 buf 仍按完整长度前进，
+  // 解码器会从错误位置解析后续条目，整个文件列表静默错位。
+  // 在分配缓冲区之前检查，避免先分配巨大内存再抛错。
+  for (let i = 0; i < files.length; i++) {
+    const nl = nbArr[i].length;
+    if (nl > 0xffff)
+      throw Error(
+        "文件名过长: 第 " + i + " 个文件 " + JSON.stringify(files[i].name.slice(0, 32)) +
+          " 的 UTF-8 长度为 " + nl + " 字节，上限 65535 字节（2 字节 nameLen 字段）",
+      );
+  }
   const total = nbArr.reduce((s, nb) => s + 2 + 8 + nb.length, 0);
   const buf = new Uint8Array(total);
   let off = 0;
