@@ -144,8 +144,49 @@ node <dir>\package\bin\npm-cli.js ci
 
 ---
 
+## 块大小与移动端
+
+块越大读文件次数越少，但内存峰值越高。一个块同时在飞的有 sink 输出缓冲、加密输入、WebCrypto 内部拷贝、读缓冲，**大约是块大小的 4 倍**：
+
+| 块 | 内存峰值 | 64 MB 编码 |
+|---|---|---|
+| 1 MB | ~4 MB | 440 ms |
+| 4 MB | ~16 MB | 312 ms |
+
+桌面机 16 MB 无所谓，低端 Android 和 iOS Safari 就不一定。Safari 对单次 ArrayBuffer 和总堆都有硬约束，超了是直接崩页而不是降速。
+
+所以默认取保守值，按设备能力分档：
+
+```
+function pickEncodeChunkKB() {
+  const mem = navigator.deviceMemory;
+  const cores = navigator.hardwareConcurrency || 2;
+  if (typeof mem !== "number") return cores >= 8 ? 2048 : 1024;  // Safari：拿不到内存，宁小勿大
+  if (mem < 4) return 1024;
+  if (mem >= 16 && cores >= 8) return 4096;                       // 明确富余才升
+  return 2048;                                                     // 默认
+}
+```
+
+用户设了 ≥ 1 MB 就尊重，但不超设备上限；设得更小则忽略，那个量级下读文件的固定开销会主导，反而更慢。
+
+**注意：分档阈值是按内存账算的，没有移动端实测支撑。** 等拿到 iOS / 低端 Android 再校准。
+
+---
+
 ## 还能快的地方
 
-Chrome 里 64 MB 编 312 ms，其中 AES 占 139 ms（460 MB/s），剩下是读文件与 stream 传输。三段串行，改成三级流水（`read(i+2)` ‖ `encrypt(i+1)` ‖ `write(i)`）能把瓶颈压到 AES 那 139 ms，端到端约 200 ms，再快 1.5 倍。
+Chrome 里 64 MB 编 312 ms，其中 AES 占 139 ms（单线程 436-460 MB/s），剩下是读文件与 stream 传输。三段串行，改成三级流水能把瓶颈压到 AES 那 139 ms。
 
-往后天花板是 WebCrypto 的 460 MB/s。要跨过它得换 AES 实现（WASM + SIMD 可到 1.5 GB/s），那是另一个量级的工程。
+WebCrypto 不是绝对上限。Worker 池能绕开单调用限制，16 核机器纯加密 64 MB：
+
+| worker 数 | 吞吐 | 相对单线程 |
+|---|---|---|
+| 1 | 436 MB/s | 1.00× |
+| 2 | 767 MB/s | 1.76× |
+| 4 | 820 MB/s | 1.88× |
+| 8 | 914 MB/s | 2.10× |
+
+但 16 核只换 2.1 倍，4→8 只涨 11%，说明瓶颈早就不是核数而是拷贝与内存带宽。放到端到端上，加密从 139 ms 降到 70 ms，总共省 70 ms。为这 70 ms 引入 Worker 池 + Transferable 搬运 + 保序写回，不值。
+
+真要跨一个量级得换 AES 实现（WASM + SIMD 可到 1.5 GB/s），那是另一个工程。

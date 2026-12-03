@@ -849,6 +849,23 @@ async function serveGroupStream(id, idx, filename) {
 // ═══════════════════════════════════════════════
 
 /**
+ * 编码块大小（KB）。
+ *
+ * 块越大读文件次数越少，但内存峰值越高：一个块同时在飞的有 sink 输出缓冲、
+ * 加密输入、WebCrypto 内部拷贝、读缓冲，大约 4 倍块大小。低端机和 Safari
+ * 内存紧张时宁可慢也不能爆。默认取 2 MB，只在明确富余时升到 4 MB。
+ */
+function pickEncodeChunkKB() {
+  const mem = navigator.deviceMemory;
+  const cores = navigator.hardwareConcurrency || 2;
+  // 拿不到内存信息（Safari 等）：按核数估，宁小勿大
+  if (typeof mem !== "number") return cores >= 8 ? 2048 : 1024;
+  if (mem < 4) return 1024;
+  if (mem >= 16 && cores >= 8) return 4096;
+  return 2048;
+}
+
+/**
  * 处理 F2P6 编码请求
  */
 async function runEncode(event, msg) {
@@ -887,9 +904,10 @@ async function runEncode(event, msg) {
       files,
       password,
       targetBmpSize,
-      // 编码器内部的块粒度，单位字节。读文件的固定开销主导小文件块，
-      // 低于 4MB 一律抬到 4MB：64MB 的读取次数从 64 降到 16。
-      chunkSize: Math.max(4096, chunkSize || 4096) * 1024,
+      // 编码器内部的块粒度，单位字节。用户设了 ≥1MB 就尊重，但不超设备上限；
+      // 设得更小时忽略——那个量级下读文件的固定开销会主导，反而更慢。
+      chunkSize:
+        (chunkSize >= 1024 ? Math.min(chunkSize, pickEncodeChunkKB()) : pickEncodeChunkKB()) * 1024,
       segInfo,
       encKey,
       segSalt,
