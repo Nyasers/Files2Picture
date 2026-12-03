@@ -45,5 +45,5 @@ export async function decodeF2P1(file, m) {
     accOff += e.size;
   }
 
-  return { entries, key: null, meta: m, dataStart: MS + off };
+  return { entries, key: null, meta: m, dataStart: MS + off, chMap: [2, 1, 0] };
 }

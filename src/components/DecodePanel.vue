@@ -297,6 +297,7 @@ async function submitDecode() {
       key: result.key,
       bmpMeta: result.meta || null,
       dataStart: result.dataStart || 0,
+      chMap: result.chMap || null,
     };
     initSelected();
     toast("解码完成，共 " + result.entries.length + " 个文件");
@@ -334,6 +335,7 @@ async function downloadFile(idx) {
         offset: ent.offset, size: ent.size,
         counter: ent.counter ? Array.from(ent.counter) : null,
         bits: ent.bits || 0, name: ent.name,
+        chMap: decodeResult.value.chMap || null,
         keyRaw, chunkSize: parseInt(chunkSize.value) || 64,
       });
       triggerDownload("/files?id=" + jobId);
@@ -370,7 +372,7 @@ async function batchDownload() {
         };
       });
       const gid = Date.now() + "";
-      sendToSW({ type: "decode-group", id: gid, files, bmpFile: decodeResult.value.file, keyRaw, chunkSize: parseInt(chunkSize.value) || 64 });
+      sendToSW({ type: "decode-group", id: gid, files, bmpFile: decodeResult.value.file, chMap: decodeResult.value.chMap || null, keyRaw, chunkSize: parseInt(chunkSize.value) || 64 });
       for (let i = 0; i < files.length; i++) {
         triggerDownload("/files?id=" + gid + "&idx=" + i);
       }

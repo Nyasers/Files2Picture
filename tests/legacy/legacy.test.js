@@ -73,8 +73,8 @@ async function downloadPath(v, blob, pwd) {
     // DecodePanel 只认 ent.counter 与 ent.bits
     const counter = e.counter ? Array.from(e.counter) : null;
     const bits = e.bits || 0;
-    // serveDecodeStream: readPayload 不带 chMap
-    const data = await readPayload(dec.meta, e.offset, e.size);
+    // serveDecodeStream: readPayload 带上解码器返回的 chMap
+    const data = await readPayload(dec.meta, e.offset, e.size, dec.chMap || undefined);
     let real = data;
     if (dec.key && counter)
       real = await aesDecrypt(data, dec.key, new Uint8Array(counter), 0, bits);
@@ -134,8 +134,7 @@ test("L4.F1 下载路径：F2P1 24-bit 数据必须逐字节正确", async () =>
   const blob = await buildLegacy(1, FILES, "", {});
   const got = await downloadPath(1, blob, "");
   const bad = got.map((g, i) => ({ i, ok: g.data.length === FILES[i].data.length && g.data.every((b, k) => b === FILES[i].data[k]) }));
-  const allOk = bad.every((b) => b.ok);
-  knownBug("L4.F1", allOk, "F2P1 下载路径未传 chMap，24-bit 数据按原生顺序读出: " + JSON.stringify(bad));
+  assert.ok(bad.every((b) => b.ok), "F2P1 下载路径数据不一致: " + JSON.stringify(bad));
 });
 
 test("L4.F2 下载路径：F2P2/F2P3 必须解密", async () => {
@@ -144,8 +143,7 @@ test("L4.F2 下载路径：F2P2/F2P3 必须解密", async () => {
     const blob = await buildLegacy(v, FILES, password, { nameEnc: true });
     const got = await downloadPath(v, blob, password);
     const bad = got.map((g, i) => ({ i, ok: g.data.length === FILES[i].data.length && g.data.every((b, k) => b === FILES[i].data[k]) }));
-    const allOk = bad.every((b) => b.ok);
-    knownBug("L4.F2", allOk, `F2P${v} entries 缺 counter/bits，下载路径不解密: ` + JSON.stringify(bad));
+    assert.ok(bad.every((b) => b.ok), `F2P${v} 下载路径数据不一致: ` + JSON.stringify(bad));
   }
 });
 

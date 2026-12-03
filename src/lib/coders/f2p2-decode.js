@@ -90,7 +90,15 @@ export async function decodeF2P2(file, m, password) {
       nonceData = buf.subarray(off, off + 12);
       off += 12;
     }
-    entries.push({ name: nm, size, nonceData: new Uint8Array(nonceData) });
+    const dataCounter = new Uint8Array(16);
+    dataCounter.set(nonceData, 0);
+    entries.push({
+      name: nm,
+      size,
+      nonceData: new Uint8Array(nonceData),
+      counter: dataCounter,
+      bits: 32,
+    });
   }
 
   let accOff = MS + off;
@@ -99,5 +107,5 @@ export async function decodeF2P2(file, m, password) {
     accOff += e.size;
   }
 
-  return { entries, key, meta: m, dataStart: MS + off };
+  return { entries, key, meta: m, dataStart: MS + off, chMap: [2, 1, 0] };
 }
