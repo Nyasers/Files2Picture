@@ -119,7 +119,8 @@ import { ref, reactive, computed, watch, nextTick } from "vue";
 import { fmt } from "../lib/f2p-core.js";
 import {
   quickDetect, decodeContainer, readF2P6Header,
-  decodeIndexSegment, verifyDataSegment, extractFileData
+  decodeIndexSegment, verifyDataSegment, extractFileData,
+  readF2P7Header, decodeIndexSegment7, verifyDataSegment7,
 } from "../lib/f2p-decode.js";
 import {
   sendToSW, waitForSw, triggerDownload, toast
@@ -240,6 +241,47 @@ async function submitDecode() {
   const pwd = password.value;
 
   try {
+    // F2P7 多分卷
+    if (images.value.some((e) => e.detected?.includes("F2P7"))) {
+      const blobs = images.value.map((e) => e.blob);
+      let indexBlob = null;
+      const dataBlobs = [];
+
+      for (const blob of blobs) {
+        let hdr;
+        try {
+          hdr = await readF2P7Header(blob);
+        } catch {
+          throw new Error("不属于同一组分卷");
+        }
+        if (hdr.segID === 0) indexBlob = blob;
+        else dataBlobs.push({ segID: hdr.segID, blob });
+      }
+      if (!indexBlob) throw new Error("未找到索引分卷 (segID=0)");
+
+      const indexInfo = await decodeIndexSegment7(indexBlob, pwd, 4 * 1048576);
+      const dataSegments = [];
+
+      if (indexInfo.segCount > 1) {
+        for (const db of dataBlobs) {
+          const info = await verifyDataSegment7(db.blob, indexInfo.key, indexInfo.indexSalt);
+          dataSegments.push({ ...info, blob: db.blob });
+        }
+        dataSegments.sort((a, b) => a.segID - b.segID);
+        if (dataSegments.length < indexInfo.segCount - 1) {
+          const missing = [];
+          for (let i = 1; i < indexInfo.segCount; i++)
+            if (!dataSegments.some((s) => s.segID === i)) missing.push(i);
+          throw new Error("缺少数据分卷: " + missing.join(", "));
+        }
+      }
+
+      decodeResult.value = { type: "f2p7", entries: indexInfo.entries, indexInfo, dataSegments };
+      initSelected();
+      toast("F2P7 解码完成，共 " + indexInfo.entries.length + " 个文件");
+      return;
+    }
+
     // F2P6 多分卷
     if (images.value.some((e) => e.detected?.includes("F2P6"))) {
       const blobs = images.value.map((e) => e.blob);
@@ -281,7 +323,7 @@ async function submitDecode() {
     }
 
     // 单 BMP 解码（F2P1-F2P5）
-    const hasNonF2P6 = images.value.some((e) => e.detected && !e.detected.includes("F2P6"));
+    const hasNonF2P6 = images.value.some((e) => e.detected && !e.detected.includes("F2P6") && !e.detected.includes("F2P7"));
     if (!hasNonF2P6 || images.value.length !== 1) {
       if (hasNonF2P6 && images.value.length > 1)
         toast("混合了 F2P6 和非 F2P6 文件，无法解码");
@@ -320,8 +362,8 @@ async function downloadFile(idx) {
   if (!decodeResult.value) return;
   const ent = decodeResult.value.entries[idx];
   try {
-    if (decodeResult.value.type === "f2p6") {
-      const gid = await prepareF2P6Decode();
+    if (decodeResult.value.type === "f2p6" || decodeResult.value.type === "f2p7") {
+      const gid = await prepareGroupDecode();
       triggerDownload("/files?id=" + gid + "&idx=" + idx);
     } else {
       await waitForSw();
@@ -353,8 +395,8 @@ async function batchDownload() {
   if (!indices.length) { toast("请选择文件"); return; }
 
   try {
-    if (decodeResult.value.type === "f2p6") {
-      const gid = await prepareF2P6Decode();
+    if (decodeResult.value.type === "f2p6" || decodeResult.value.type === "f2p7") {
+      const gid = await prepareGroupDecode();
       for (const idx of indices) {
         triggerDownload("/files?id=" + gid + "&idx=" + idx);
       }
@@ -380,6 +422,36 @@ async function batchDownload() {
   } catch (e) {
     toast("批量下载失败: " + (e.message || ""));
   }
+}
+
+async function prepareGroupDecode() {
+  if (decodeResult.value.type === "f2p7") return prepareF2P7Decode();
+  return prepareF2P6Decode();
+}
+
+async function prepareF2P7Decode() {
+  await waitForSw();
+  const info = decodeResult.value.indexInfo;
+  const rawKey = await crypto.subtle.exportKey("raw", info.key);
+  const gid = Date.now() + "";
+  sendToSW({
+    type: "f2p7-decode-group",
+    id: gid,
+    entries: info.entries.map((e) => ({ name: e.name, size: e.size, globalOffset: e.globalOffset })),
+    keyRaw: Array.from(new Uint8Array(rawKey)),
+    indexBlob: info.blob,
+    indexSegSalt: Array.from(info.segSalt),
+    indexMetaSize: info.metaSize,
+    dataInIndex: info.dataInIndex,
+    dataSegments: decodeResult.value.dataSegments.map((s) => ({
+      segID: s.segID,
+      segSalt: Array.from(s.segSalt),
+      dataSize: s.dataSize,
+      blob: s.blob,
+    })),
+    chunkSize: 4 * 1048576,
+  });
+  return gid;
 }
 
 async function prepareF2P6Decode() {

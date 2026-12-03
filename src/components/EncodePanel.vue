@@ -50,6 +50,13 @@
       <!-- 参数 + 操作按钮 -->
       <div class="controls-row">
         <div class="param-group">
+          <label>格式</label>
+          <select v-model="format" class="select">
+            <option value="f2p7">F2P7</option>
+            <option value="f2p6">F2P6</option>
+          </select>
+        </div>
+        <div class="param-group">
           <label>分卷</label>
           <select v-model="targetBmpSize" class="select">
             <option value=""></option>
@@ -118,6 +125,7 @@ const emit = defineEmits(["encode-done"]);
 
 const files = ref([]);
 const password = ref("");
+const format = ref("f2p7");
 const encoding = ref(false);
 const dragOver = ref(false);
 const bmpSizeWarn = ref("");
@@ -203,12 +211,17 @@ async function submitEncode() {
   const bmpSize = (parseInt(targetBmpSize.value) || 0) * 1048576;
 
   if (bmpSize > 0) {
+    const isF7 = format.value === "f2p7";
+    const entryFixed = isF7 ? 12 : 10;
+    const fixedMeta = isF7 ? 40 : 32;
+    const reserve = isF7 ? 0 : 8;
     const nameLen = selFiles.reduce((s, f) => s + new TextEncoder().encode(f.name).length, 0);
-    const fileListSize = selFiles.length * (2 + 8) + nameLen;
-    const minEnc = 32 + fileListSize;
-    const avail = bmpSize - 54 - 8 - 36;
+    // F2P7 的 nameLen 是 4 字节字段且条目 4 字节对齐，每条最多多 4 字节填充
+    const fileListSize = selFiles.length * entryFixed + nameLen + (isF7 ? selFiles.length * 3 : 0);
+    const minEnc = fixedMeta + fileListSize;
+    const avail = bmpSize - 54 - reserve - 36;
     if (avail < minEnc) {
-      const need = Math.ceil((minEnc + 54 + 8 + 36) / 1048576);
+      const need = Math.ceil((minEnc + 54 + reserve + 36) / 1048576);
       toast("文件列表装不下索引分卷，至少需要 " + need + " MB");
       encoding.value = false;
       return;
@@ -218,6 +231,7 @@ async function submitEncode() {
   sendToSW({
     type: "encode", files: selFiles.map((f) => f.file),
     password: pwd, targetBmpSize: bmpSize, chunkSize: cs, jobId,
+    format: format.value,
   });
 
   const ready = await new Promise((resolve) => {

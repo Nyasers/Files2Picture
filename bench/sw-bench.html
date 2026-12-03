@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<title>F2P6 vs F2P7 真实 SW 路径</title>
+<style>
+  body { font: 14px/1.6 ui-monospace, Consolas, monospace; background: #111; color: #ddd; padding: 24px; }
+  h1 { font-size: 16px; color: #8fd; }
+  table { border-collapse: collapse; margin: 12px 0 20px; }
+  td, th { border: 1px solid #333; padding: 4px 10px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  #log { color: #888; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>真实 Service Worker 编码路径</h1>
+<div id="log">booting…</div>
+<script type="module">
+const MB = Number(new URL(location.href).searchParams.get("mb") || 64);
+const bytes = MB * 1024 * 1024;
+const logEl = document.getElementById("log");
+const log = (s) => { logEl.textContent += "\n" + s; };
+const rows = [];
+function render() {
+  const t = document.createElement("table");
+  t.innerHTML =
+    "<tr><th>项目</th><th>ms</th><th>MB/s</th><th>备注</th></tr>" +
+    rows.map((r) => `<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td><td>${r[3]}</td></tr>`).join("");
+  document.querySelectorAll("table").forEach((e) => e.remove());
+  document.body.insertBefore(t, logEl);
+}
+function row(name, ms, extra) {
+  rows.push([name, ms.toFixed(0), (bytes / 1048576 / (ms / 1000)).toFixed(1), extra || ""]);
+  render();
+}
+
+// ── 注册 SW ──
+// 源码版 sw.js 带 ESM import，必须按 module 注册；构建后会内联成单文件，
+// 那时按 classic 注册也能跑，但 module 注册同样兼容。
+const reg = await navigator.serviceWorker.register("/src/sw.js", {
+  scope: "/",
+  type: "module",
+  updateViaCache: "none",
+});
+await navigator.serviceWorker.ready;
+const sw = reg.active || reg.waiting || reg.installing;
+if (!sw) throw new Error("SW 未激活");
+log("SW 已激活: " + sw.state);
+
+// serve-bench 每次重启端口不同，controller 可能还没挂上
+if (!navigator.serviceWorker.controller) {
+  await new Promise((resolve) => {
+    const t = setTimeout(resolve, 5000);
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      clearTimeout(t);
+      resolve();
+    }, { once: true });
+  });
+}
+log("controller: " + (navigator.serviceWorker.controller ? "ok" : "missing"));
+if (!navigator.serviceWorker.controller) throw new Error("fetch 不会被 SW 拦截，测量无效");
+
+// 消息总线
+const waiters = new Map();
+navigator.serviceWorker.addEventListener("message", (e) => {
+  const m = e.data;
+  if (!m || !m.type) return;
+  const key = m.jobId || m.id;
+  const arr = waiters.get(key);
+  if (arr) for (const fn of arr.splice(0)) fn(m);
+});
+function waitMsg(key, pred, timeout = 180000) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error("等消息超时 " + key)), timeout);
+    const fn = (m) => { if (pred(m)) { clearTimeout(t); resolve(m); } else push(fn); };
+    function push(f) {
+      const arr = waiters.get(key) || [];
+      arr.push(f);
+      waiters.set(key, arr);
+    }
+    push(fn);
+  });
+}
+const send = (msg) => sw.postMessage(msg);
+
+// ── 数据 ──
+function mkFile(name, n) {
+  const parts = [];
+  const step = 1024 * 1024;
+  for (let off = 0; off < n; off += step) {
+    const a = new Uint8Array(Math.min(step, n - off));
+    crypto.getRandomValues(a.subarray(0, Math.min(4096, a.length)));
+    parts.push(a);
+  }
+  return new File(parts, name, { type: "application/octet-stream" });
+}
+
+async function runEncode(format, chunkKB, round) {
+  const file = mkFile("bench.bin", bytes);
+  const jobId = "enc-" + format + "-" + chunkKB + "-" + Date.now();
+  const done = waitMsg(jobId, (m) => m.type === "job-done");
+  const err = waitMsg(jobId, (m) => m.type === "job-error");
+
+  const t0 = performance.now();
+  send({
+    type: "encode",
+    files: [file],
+    password: "pw",
+    targetBmpSize: 0,
+    chunkSize: chunkKB,
+    jobId,
+    format,
+  });
+  const ready = await waitMsg(jobId, (m) => m.type === "encode-ready");
+  const tReady = performance.now() - t0;
+
+  // 并发请求全部分卷，与页面 triggerDownload 行为一致
+  const segCount = ready.segCount;
+  const fetchStart = performance.now();
+  let total = 0;
+  const results = await Promise.all(
+    Array.from({ length: segCount }, async (_, i) => {
+      const res = await fetch("/files?id=" + jobId + "&idx=" + i, { redirect: "follow" });
+      if (!res.ok) throw new Error("分卷 " + i + " HTTP " + res.status);
+      const buf = await res.arrayBuffer();
+      return buf.byteLength;
+    }),
+  );
+  total = results.reduce((s, n) => s + n, 0);
+  const totalMs = performance.now() - t0;
+  const fetchMs = performance.now() - fetchStart;
+
+  try { await done; } catch (e) { await err.catch(() => {}); throw e; }
+
+  row(
+    `R${round} F2P${format === "f2p7" ? 7 : 6} chunk=${chunkKB}KB`,
+    totalMs,
+    `ready ${tReady.toFixed(0)}ms, 取流 ${fetchMs.toFixed(0)}ms, seg=${segCount}`,
+  );
+  return { segCount, total };
+}
+
+const CASES = [
+  ["f2p6", 64],
+  ["f2p6", 4096],
+  ["f2p7", 4096],
+  ["f2p7", 1024],
+];
+// 两轮：第一轮含 JIT 预热与磁盘缓存冷启动，取第二轮作稳定值
+for (let round = 1; round <= 2; round++) {
+  for (const [fmt, kb] of CASES) {
+    await runEncode(fmt, kb, round);
+  }
+}
+
+window.__bench = { MB, rows, done: true };
+log("DONE");
+</script>
+</body>
+</html>

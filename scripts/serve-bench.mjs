@@ -33,8 +33,7 @@ createServer(async (req, res) => {
     res.writeHead(200, {
       "Content-Type": MIME[extname(abs)] || "application/octet-stream",
       "Cache-Control": "no-store",
-      "Cross-Origin-Opener-Policy": "same-origin",
-      "Cross-Origin-Embedder-Policy": "require-corp",
+      "Service-Worker-Allowed": "/",
     });
     res.end(body);
   } catch (e) {

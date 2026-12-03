@@ -6,7 +6,7 @@
 
 ### 物理下限
 
-任何编码/解码实现都必须把数据读一遍、写一遍。Chrome 里这两件事的实测速度：
+任何编码实现都必须把数据读一遍、加密一遍、写一遍。Chrome 里这三件事的实测速度：
 
 | 操作 | 实测 |
 |---|---|
@@ -16,31 +16,46 @@
 | WebCrypto AES-CTR 4 MB 块串行 | 460 MB/s |
 | WebCrypto AES-CTR 4 MB 块 ×4 并发 | 451 MB/s |
 
-64 MB 端到端（编码 + 解码）的物理下限：读两遍 90 ms + 写两遍 40 ms = **130 ms**。F2P6 实测 1290 ms，所以**即使把加密完全去掉、所有搬运做到零开销，绝对上限也只有 10 倍**。加上必须的 AES-CTR（460 MB/s，64 MB 要 139 ms/次），现实上限是 **4.6 倍**。
+64 MB 编码链路的下限：读 45 ms + 加密 139 ms + 写 20 ms = **204 ms**。F2P6 实测 1745 ms，所以**即使把所有搬运做到零开销、把三级流水拉满，绝对上限也只有 8.5 倍**。
 
-要把 1290 ms 压到 13 ms（100 倍）需要 5 GB/s 的 AES 吞吐，比单核 AES-NI 的硬件极限还高。**这条路走不通，不是优化不够。**
+F2P7 现在跑在 682 ms（2.56×），距离 204 ms 还有 3.3 倍的流水化空间，但那 204 ms 里有 139 ms 是 WebCrypto 硬性成本。要 100 倍得在 17 ms 内完成 64 MB 的读 + 加密 + 写，需要 3.8 GB/s 的 AES 吞吐，超过单核 AES-NI 的硬件极限。**这条路走不通，不是优化不够。**
 
 ### 实际拿到多少
 
-Chrome（ego lite，64 MB 单文件，跑两轮取区间）：
+**真实 Service Worker 编码链路**（Chrome / ego lite，64 MB 单文件，含 SW 编码 + stream 传输到页面，跑两轮）：
+
+| 配置 | 轮 1 | 轮 2 | 均值 | MB/s |
+|---|---|---|---|---|
+| F2P6 chunk=64KB（默认） | 1708 | 1783 | **1745** | 36.7 |
+| F2P6 chunk=4MB | 1224 | 1176 | 1200 | 53.3 |
+| F2P7 chunk=4MB | 669 | 695 | **682** | 93.8 |
+| F2P7 chunk=1MB | 698 | 622 | 660 | 97.0 |
+
+| 对比 | 倍数 |
+|---|---|
+| F2P7 4MB / F2P6 64KB（真实默认配置） | **2.56×** |
+| F2P7 4MB / F2P6 4MB（同等 chunk，只看格式与实现） | **1.76×** |
+| chunk 从 64KB 抬到 4MB 单独贡献 | 1.45× |
+
+**纯计算层**（不经过 SW 与 stream 传输）：
 
 | 指标 | F2P6 | F2P7 | 倍数 |
 |---|---|---|---|
-| 编码 | 84.6 MB/s（757 ms，4098 chunk） | 242–306 MB/s（210–265 ms，17 chunk） | **2.9×** |
-| 解码 | 120.1 MB/s（533 ms） | 264–291 MB/s（220–242 ms） | **2.3×** |
-| 端到端 | 1290 ms | 430–507 ms | **2.5×** |
+| 编码 | 84.6 MB/s | 242–306 MB/s | **2.9×** |
+| 解码 | 120.1 MB/s | 264–291 MB/s | **2.3×** |
 
-Node 26 / V8，256 MB 单文件：
+**Node 26 / V8**，256 MB 单文件：
 
 | 指标 | F2P6 | F2P7 | 倍数 |
 |---|---|---|---|
 | 编码 | 95.6 MB/s | 455.7 MB/s | **4.8×** |
 | 解码 | 210.8 MB/s | 524.9 MB/s | **2.5×** |
-| 端到端 | 3898 ms | 1050 ms | **3.7×** |
 
-**浏览器的倍数比 Node 低，主要卡在 WebCrypto**：同一份代码，AES-CTR 在 Node 里 1150 MB/s，在 Chrome 里只有 460 MB/s。F2P7 的编码路径已经贴着这个天花板在跑（242–306 对 460），再优化搬运也换不到多少。
+真实链路比纯计算低一档（2.56× 对 2.9×），差额是 stream 传输的固定成本：F2P6 64MB 产出 4098 个 chunk，F2P7 是 17 个，但两边都要把 64MB 搬过 SW → 页面这道边界。
 
-32 MB 小 payload 上倍数还会再低一档（编码 2.8×），因为 F2P6 的每行分配在小规模时被缓存掩盖。**payload 越大，F2P7 的相对优势越明显。**
+浏览器倍数比 Node 低，主要卡在 WebCrypto：同一份代码，AES-CTR 在 Node 里 1150 MB/s，在 Chrome 里只有 460 MB/s。
+
+32 MB 小 payload 上倍数还会再低一档，因为 F2P6 的每行分配在小规模时被缓存掩盖。**payload 越大，F2P7 的相对优势越明显。**
 
 ---
 
@@ -177,18 +192,27 @@ F2P7 的全部校验点，每一条都有对应测试：
 
 ## 接线状态
 
-`src/lib/coders/f2p7-encode.js` 与 `src/lib/coders/f2p7-decode.js` 已完成并通过测试，`src/lib/f2p-core.js` 新增 `bmpLayout7` / `bmpHeader7` / `createBmpSink` / `readPayload7`。
+已接入 `src/sw.js` 的编码与解码路径：
 
-浏览器实测用 `bench/browser-bench.html` + `scripts/serve-bench.mjs`：
+- `runEncode` 按 `msg.format` 分派，默认 F2P7，`"f2p6"` 走旧路径
+- `encodeSegmentsSequentially` 按 `job.format` 调 F2P7 编码器，并负责 `closeStream`（F2P7 编码函数只返回成败）
+- `pendingF2P7DecodeGroups` + `f2p7-decode-group` 消息 + `serveF2P7DecodeStream` 承载解码流
+- `EncodePanel` 增加格式下拉（F2P7 / F2P6）
+- `DecodePanel` 按 `quickDetect` 结果分派 F2P7 解码
+
+单位陷阱已处理：F2P7 内部 API 的 `chunkSize` 是**字节**，`sw.js` 里 F2P6 的 `chunkSize` 是 **KB**。`runEncode` 在写入 job 时按格式转换，F2P7 低于 1MB 一律抬到 1MB。
+
+### 实测入口
 
 ```
 node scripts/serve-bench.mjs 8799
-# 打开 http://127.0.0.1:8799/bench/browser-bench.html?mb=64
 ```
 
-尚未接入 `src/sw.js` 的下载路径与 `DecodePanel`。接入时注意两点：
+- `bench/browser-bench.html?mb=64` — 纯计算对比（不经过 SW）
+- `bench/sw-bench.html?mb=64` — 真实 SW 编码链路（编码 + stream 传输）
 
-- F2P7 内部 API 的 `chunkSize` 单位是**字节**，`sw.js` 现有的 `chunkSize` 是 **KB**，必须在边界转换。
-- `createBmpSink` 的 `emit` 必须同步（`controller.enqueue` 满足）。
+`sw-bench.html` 用 `{ type: "module" }` 注册源码版 `sw.js`。构建产物已内联成单文件，按 classic 注册也行，但源码态必须声明 module，否则 `import` 会以 `ServiceWorker script evaluation failed` 失败。
 
-真实下载路径的开销还未量化：F2P6 在 64 MB 上产出 4098 个 stream chunk，F2P7 是 17 个，每个 chunk 都要过一次 SW → 渲染进程的转移。这部分只有接进 `sw.js` 才能测。
+### 未验证
+
+`npm` 不在本机 PATH，`node_modules` 未安装，因此 **rspack 构建没跑过**。`sw.js` 与各 lib 模块的语法由 `node --check` 与实际加载（页面 `import()`、SW 注册）验证过，但 `.vue` 改动（`EncodePanel` 的格式下拉、`DecodePanel` 的 F2P7 分支）只做了代码审阅，没有编译产物验证。
