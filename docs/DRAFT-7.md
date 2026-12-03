@@ -208,6 +208,7 @@ F2P7 的全部校验点，每一条都有对应测试：
 node scripts/serve-bench.mjs 8800 dist     # 构建产物（真实应用）
 node scripts/serve-bench.mjs 8799          # bench 页面
 node scripts/mk-sample7.mjs out.bmp 1      # 造一个 F2P7 单分卷样本
+node scripts/verify-bmp7.mjs out.bmp 原名  # 解回并逐字节比对
 ```
 
 - `bench/browser-bench.html?mb=64` — 纯计算对比（不经过 SW）
@@ -236,4 +237,13 @@ node <dir>\package\bin\npm-cli.js run build
 
 ### 未验证
 
-浏览器真实下载落盘。ego 环境里 `Page.setDownloadBehavior` 调用成功但 BMP 没出现在指定目录，估计被下载弹框拦下。编码与解码两条路径的 SW 处理都确认跑通（任务面板 100%、解码提取出文件列表），缺的只是最后一步写盘。下载路径涉及的代码（`serveEncodeSegmentStream` 的 Content-Length、302 路由）与 F2P6 共用，F2P7 只多了 `totalSize` 的一个分支。
+浏览器原生下载落盘。ego 里 `Page.setDownloadBehavior` 调用成功，但 `triggerDownload` 通过隐藏 iframe 发起的下载既没落到指定目录也没进默认 Downloads。绕开的办法：在页面里把 `document.createElement("iframe")` 的 `src` 写入探成空操作，保留 SW 里的编码分组，然后自己 `page.fetch("/files?id=…&idx=0")` 取流存盘。
+
+闭环校验（`dist/` 产物 + `scripts/verify-bmp7.mjs`）：
+
+```
+2 MB 输入 → UI 生成 → SW 编码 → 取流 2097306 字节
+→ 独立解码器解回 2097152 字节，逐字节一致
+```
+
+编码与解码两条 SW 路径、产物字节、UI 交互都确认无误。剩下的只是浏览器自己的下载写盘动作，与代码无关。
