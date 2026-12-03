@@ -234,16 +234,17 @@ node <dir>\package\bin\npm-cli.js run build
 - Chrome 加载 `dist/` 正常，`sw.js` 注册为 activated 并控制页面
 - 编码面板出现格式下拉，默认 F2P7；点“生成”后任务跑到 100%
 - 解码面板对 `scripts/mk-sample7.mjs` 生成的样本识别为 `BMP · 32-bit · F2P7`，点“提取”后提示「F2P7 解码完成，共 1 个文件」并列出 `sample-payload.bin`
+- **浏览器原生下载成功**：BMP 落在 ego 的默认下载目录 `D:\Download`，2097306 字节
 
-### 未验证
-
-浏览器原生下载落盘。ego 里 `Page.setDownloadBehavior` 调用成功，但 `triggerDownload` 通过隐藏 iframe 发起的下载既没落到指定目录也没进默认 Downloads。绕开的办法：在页面里把 `document.createElement("iframe")` 的 `src` 写入探成空操作，保留 SW 里的编码分组，然后自己 `page.fetch("/files?id=…&idx=0")` 取流存盘。
-
-闭环校验（`dist/` 产物 + `scripts/verify-bmp7.mjs`）：
+用 `scripts/verify-bmp7.mjs` 解回下载产物：
 
 ```
-2 MB 输入 → UI 生成 → SW 编码 → 取流 2097306 字节
+2 MB 输入 → UI 生成 → SW 编码 → 原生下载 2097306 字节
 → 独立解码器解回 2097152 字节，逐字节一致
 ```
 
-编码与解码两条 SW 路径、产物字节、UI 交互都确认无误。剩下的只是浏览器自己的下载写盘动作，与代码无关。
+两个样本（`F2P.mx7psm6l` / `F2P.mx7psu9a`）结果相同：magic OK、segID=0、ps=2097252、w=h=724、metaSize=64、条目 `test-2mb.bin (2097152)`、逐字节一致。
+
+### 环坑
+
+`Page.setDownloadBehavior` 在 ego 上调用返回成功但不生效，它不会改变实际落盘目录。先按这个目录找文件会误判为“下载失败”，实际文件一直在浏览器默认下载目录里。
