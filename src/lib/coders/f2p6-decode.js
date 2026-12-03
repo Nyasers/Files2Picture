@@ -216,6 +216,33 @@ function buildSegmentMap(indexInfo, dataSegments) {
     });
   }
   const sortedSegs = [...dataSegments].sort((a, b) => a.segID - b.segID);
+
+  // segID 必须从 1 开始连续：重复/断号/出现 0 都会让下面的累加产生
+  // 重叠或空洞的映射，解码时会静默拿到错位数据，所以这里必须先拒绝。
+  const seen = new Set();
+  const dups = new Set();
+  for (const seg of sortedSegs) {
+    if (seen.has(seg.segID)) dups.add(seg.segID);
+    seen.add(seg.segID);
+  }
+  if (dups.size > 0)
+    throw Error(
+      "数据分卷 segID 重复: " +
+        [...dups].sort((a, b) => a - b).join(", ") +
+        "（分卷数 " + sortedSegs.length + "）",
+    );
+  if (seen.has(0))
+    throw Error("数据分卷 segID 不能为 0（0 保留给索引分卷）");
+  const missingSegIds = [];
+  for (let i = 1; i <= sortedSegs.length; i++)
+    if (!seen.has(i)) missingSegIds.push(i);
+  if (missingSegIds.length > 0)
+    throw Error(
+      "数据分卷 segID 不连续，缺少: " +
+        missingSegIds.join(", ") +
+        "（实得 " + sortedSegs.length + " 个分卷）",
+    );
+
   let cum = dataInIndex;
   for (const seg of sortedSegs) {
     allSegments.push({
@@ -320,7 +347,14 @@ export async function extractFileData(indexInfo, dataSegments, fileIdx) {
     );
     fileOff += take;
   }
-  return written < entry.size ? result.subarray(0, written) : result;
+  // 数据不足必须显式失败：静默返回短数据会让调用方把损坏的文件当成完整的。
+  // 零长度文件在上面已提前返回，不会走到这里。
+  if (written < entry.size)
+    throw Error(
+      "文件数据不完整: 索引 " + fileIdx + " (" + entry.name + ") 声明 " +
+        entry.size + " 字节，实际仅取得 " + written + " 字节",
+    );
+  return result;
 }
 
 /**
@@ -366,5 +400,12 @@ export async function extractFileDataRange(
     readStart,
     readEnd,
   );
-  return written < readLen ? result.subarray(0, written) : result;
+  // 同上：区间读不满必须显式失败。readLen <= 0 的合法路径已在上面返回空数组。
+  if (written < readLen)
+    throw Error(
+      "文件数据不完整: 索引 " + fileIdx + " (" + entry.name + ") 区间 " +
+        rangeStart + "+" + readLen + " 请求 " + readLen +
+        " 字节，实际仅取得 " + written + " 字节",
+    );
+  return result;
 }

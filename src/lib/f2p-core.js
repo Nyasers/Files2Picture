@@ -186,6 +186,10 @@ export function buildBMPStream(payloadSize, onRow) {
   let col = 0,
     rowIdx = 0;
   let bp = 0;
+  // 当前行是否已写入过任何字节。不能用 col > 0 判断：
+  // payload 停在未对齐像素且恰好回到行首时 col 已归零，但 rowBuf 里有脏数据。
+  // 也不能用 bp % BPP 判断：bp 进入尾巴区后取模同样非零，会误 flush 空行。
+  let rowDirty = false;
   let writeChain = Promise.resolve();
   const tailBuf = new Uint8Array(tailSize);
   let tailOff = 0;
@@ -197,6 +201,7 @@ export function buildBMPStream(payloadSize, onRow) {
     }
     rowBuf = new Uint8Array(rb);
     col = 0;
+    rowDirty = false;
     rowIdx++;
   }
 
@@ -229,6 +234,7 @@ export function buildBMPStream(payloadSize, onRow) {
             bp++;
             if (bp % BPP === 0) col++;
           }
+          rowDirty = true;
           if (col >= w) flushRow();
         } else {
           // ── 尾巴区：直接缓存，不行对齐 ──
@@ -266,12 +272,14 @@ export function buildBMPStream(payloadSize, onRow) {
       );
     },
     pad() {
-      // 清尾行
-      if (col > 0 && onRow) {
+      // 清尾行：只要本行写过任何字节就必须 flush（含未对齐像素的残缺行）。
+      // rowDirty 只在像素区写入时置位，进入尾巴区后不会被置位，因此不会误 flush。
+      if (rowDirty && onRow) {
         const copy = new Uint8Array(rowBuf);
         writeChain = writeChain.then(() => onRow(copy));
         rowIdx++;
       }
+      rowDirty = false; // 幂等：重复调用 pad() 不得重复推同一行
       // 填充剩余空行（仅当 pds > ps 时触发，当前实现 pds ≤ ps 不会走到这里）
       while (rowIdx < h && onRow) {
         const copy = new Uint8Array(rb);
