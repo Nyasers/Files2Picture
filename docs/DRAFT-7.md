@@ -205,7 +205,9 @@ F2P7 的全部校验点，每一条都有对应测试：
 ### 实测入口
 
 ```
-node scripts/serve-bench.mjs 8799
+node scripts/serve-bench.mjs 8800 dist     # 构建产物（真实应用）
+node scripts/serve-bench.mjs 8799          # bench 页面
+node scripts/mk-sample7.mjs out.bmp 1      # 造一个 F2P7 单分卷样本
 ```
 
 - `bench/browser-bench.html?mb=64` — 纯计算对比（不经过 SW）
@@ -213,6 +215,25 @@ node scripts/serve-bench.mjs 8799
 
 `sw-bench.html` 用 `{ type: "module" }` 注册源码版 `sw.js`。构建产物已内联成单文件，按 classic 注册也行，但源码态必须声明 module，否则 `import` 会以 `ServiceWorker script evaluation failed` 失败。
 
+### 构建与应用验证
+
+本机 `npm` 不在 PATH（`C:\Program Files\nodejs` 只有 pnpm/yarn 的 corepack shim，而 corepack 本体缺失）。绕开的方式：从 registry 拉 npm 自己的 tarball，用 `tar.exe` 解包后直接跑 `bin/npm-cli.js`。
+
+```
+curl.exe -sL https://registry.npmjs.org/npm/-/npm-<ver>.tgz -o npm.tgz
+tar.exe -xzf npm.tgz -C <dir>
+node <dir>\package\bin\npm-cli.js ci
+node <dir>\package\bin\npm-cli.js run build
+```
+
+结果：
+
+- `npm ci` 装 127 个包，4 秒
+- `npm run build` 两个 bundle 均编译成功（page 360ms / sw 29ms），产物 `dist/`
+- Chrome 加载 `dist/` 正常，`sw.js` 注册为 activated 并控制页面
+- 编码面板出现格式下拉，默认 F2P7；点“生成”后任务跑到 100%
+- 解码面板对 `scripts/mk-sample7.mjs` 生成的样本识别为 `BMP · 32-bit · F2P7`，点“提取”后提示「F2P7 解码完成，共 1 个文件」并列出 `sample-payload.bin`
+
 ### 未验证
 
-`npm` 不在本机 PATH，`node_modules` 未安装，因此 **rspack 构建没跑过**。`sw.js` 与各 lib 模块的语法由 `node --check` 与实际加载（页面 `import()`、SW 注册）验证过，但 `.vue` 改动（`EncodePanel` 的格式下拉、`DecodePanel` 的 F2P7 分支）只做了代码审阅，没有编译产物验证。
+浏览器真实下载落盘。ego 环境里 `Page.setDownloadBehavior` 调用成功但 BMP 没出现在指定目录，估计被下载弹框拦下。编码与解码两条路径的 SW 处理都确认跑通（任务面板 100%、解码提取出文件列表），缺的只是最后一步写盘。下载路径涉及的代码（`serveEncodeSegmentStream` 的 Content-Length、302 路由）与 F2P6 共用，F2P7 只多了 `totalSize` 的一个分支。
