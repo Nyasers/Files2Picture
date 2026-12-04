@@ -278,14 +278,12 @@ self.addEventListener("activate", (event) => {
 });
 
 const jobs = new Map();
-const pendingStreams = new Map(); // jobId -> { push, close }
 const pendingDecodeStreams = new Map(); // jobId -> { bmpFile, key, offset, size, counter(16B), bits, name }
 const pendingDecodeGroups = new Map(); // groupId -> { files: [{offset,size,counter,bits,name}], key, chunkSize }
-const pendingEncodeGroups = new Map(); // id -> { jobId, segCount, segments: [{segID, segInfo}] }
+const pendingEncodeGroups = new Map(); // id -> { jobId, format, segCount, segments, pending, encodingStarted, prefixSum }
 const pendingF2P6DecodeGroups = new Map(); // id -> { key, entries, blobs: [bmpMeta], segments }
 const pendingF2P7DecodeGroups = new Map(); // id -> { entries, key, indexInfo, dataSegments }
 const fileRoutes = new Map(); // hash -> { id, idx, kind }
-let jobIdCounter = 0;
 
 // ── 消息处理 ──
 
@@ -353,18 +351,11 @@ self.addEventListener("fetch", async (event) => {
         if (!id) return new Response("缺少 id", { status: 400 });
         const idx = url.searchParams.get("idx");
 
-        // 单文件
+        // 单文件（仅旧格式解码）
         if (idx === null) {
-          let fileName;
-          const encJob = pendingStreams.get(id);
-          if (encJob)
-            fileName =
-              encJob.name || (jobs.get(id) || {}).filename || "export.bin";
-          else {
-            const decJob = pendingDecodeStreams.get(id);
-            if (decJob) fileName = decJob.name || "file.bin";
-          }
-          if (!fileName) return new Response("未找到任务", { status: 404 });
+          const decJob = pendingDecodeStreams.get(id);
+          if (!decJob) return new Response("未找到任务", { status: 404 });
+          const fileName = decJob.name || "file.bin";
           const hash = await computeFileHash(id);
           fileRoutes.set(hash, { id });
           return Response.redirect(
@@ -373,7 +364,7 @@ self.addEventListener("fetch", async (event) => {
           );
         }
 
-        // 分组 — 解码组、编码分卷或 F2P6 解码分卷
+        // 分组 — 解码组、F2P6 / F2P7 解码分卷、编码分卷
         const decGroup = pendingDecodeGroups.get(id);
         const encGroup = pendingEncodeGroups.get(id);
         const f2p6Group = pendingF2P6DecodeGroups.get(id);
@@ -581,8 +572,6 @@ async function computeFileHash(id, idx) {
 }
 
 function serveStream(id) {
-  const encJob = pendingStreams.get(id);
-  if (encJob) return serveEncodeStream(id);
   const decJob = pendingDecodeStreams.get(id);
   if (decJob) return serveDecodeStream(id);
   return new Response("未找到任务", { status: 404 });
@@ -600,9 +589,6 @@ function postToClients(msg) {
   self.clients.matchAll().then((cs) => {
     for (const c of cs) c.postMessage(msg);
   });
-}
-function genJobId() {
-  return "job_" + ++jobIdCounter + "_" + Date.now().toString(36);
 }
 function cancelJob(id) {
   const j = jobs.get(id);
@@ -641,30 +627,6 @@ function listJobs() {
 }
 
 // ── 流式响应函数（供 fetch handler 调用）──
-
-function serveEncodeStream(id) {
-  const encJob = pendingStreams.get(id);
-  if (!encJob) return new Response("未找到任务", { status: 404 });
-  const fileName = encJob.name || (jobs.get(id) || {}).filename || "export.bin";
-  const headers = attachHdr();
-  if (encJob.size) headers.set("Content-Length", String(encJob.size));
-  const stream = new ReadableStream({
-    start(c) {
-      encJob.push = (d) => c.enqueue(d);
-      encJob.close = () => {
-        try {
-          c.close();
-        } catch {}
-      };
-      if (encJob.pushReady) encJob.pushReady();
-    },
-    cancel() {
-      const j = jobs.get(id);
-      if (j) j.cancelled = true;
-    },
-  });
-  return new Response(stream, { headers });
-}
 
 async function serveDecodeStream(id) {
   const decJob = pendingDecodeStreams.get(id);
@@ -863,7 +825,7 @@ async function serveGroupStream(id, idx, filename) {
 
 
 // ═══════════════════════════════════════════════
-// F2P6 编码处理
+// 编码处理
 // ═══════════════════════════════════════════════
 
 /**
@@ -1027,10 +989,7 @@ async function serveEncodeSegmentStream(id, idx) {
   const stream = await streamPromise;
 
   // F2P7 实际文件长 = bfOffBits + C（bfOffBits 已含表密文长）
-  const totalSize =
-    group.format === "f2p7"
-      ? segInfo.bfOffBits + segInfo.C
-      : 54 + 8 + segInfo.payloadSize;
+  const totalSize = segInfo.bfOffBits + segInfo.C;
   const headers = new Headers({
     "Content-Type": "image/bmp",
     "Content-Disposition": 'attachment; filename="' + fileName + '"',

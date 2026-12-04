@@ -303,7 +303,7 @@ export async function buildRawBmp(payloadSize, payload) {
   };
 }
 
-// ── F2P6 编码（镜像 src/sw.js runEncode）─────────
+// ── F2P6 编码（镜像已归档的 F2P6 runEncode）─────────
 
 /**
  * @param {File[]} files
