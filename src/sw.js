@@ -16,8 +16,18 @@ import {
   encodeIndexSegment,
   encodeDataSegment,
   buildFileEntriesFromFiles,
+  buildFileIndex,
 } from "./lib/f2p-encode.js";
 import { extractFileDataRange } from "./lib/coders/f2p6-decode.js";
+import {
+  precomputeSegments as precomputeSegments7,
+  encodeIndexSegment as encodeIndexSegment7,
+  encodeDataSegment as encodeDataSegment7,
+} from "./lib/coders/f2p7-encode.js";
+import {
+  decodeHeader as decodeHeader7,
+  extractFileDataRange as extractFileDataRange7,
+} from "./lib/coders/f2p7-decode.js";
 
 // ═══════════════════════════════════════════════
 // PWA 缓存配置 — hash-manifest 驱动，替代 TTL SWR
@@ -283,6 +293,7 @@ const pendingDecodeStreams = new Map(); // jobId -> { bmpFile, key, offset, size
 const pendingDecodeGroups = new Map(); // groupId -> { files: [{offset,size,counter,bits,name}], key, chunkSize }
 const pendingEncodeGroups = new Map(); // id -> { jobId, segCount, segments: [{segID, segInfo}] }
 const pendingF2P6DecodeGroups = new Map(); // id -> { key, entries, blobs: [bmpMeta], segments }
+const pendingF2P7DecodeGroups = new Map(); // id -> { entries, key, indexInfo, dataSegments }
 const fileRoutes = new Map(); // hash -> { id, idx, kind }
 let jobIdCounter = 0;
 
@@ -314,6 +325,9 @@ self.addEventListener("message", (event) => {
       break;
     case "f2p6-decode-group":
       handleF2P6DecodePrepare(event, msg);
+      break;
+    case "f2p7-decode-group":
+      handleF2P7DecodePrepare(event, msg);
       break;
   }
 });
@@ -373,9 +387,22 @@ self.addEventListener("fetch", async (event) => {
         const decGroup = pendingDecodeGroups.get(id);
         const encGroup = pendingEncodeGroups.get(id);
         const f2p6Group = pendingF2P6DecodeGroups.get(id);
-        if (!decGroup && !encGroup && !f2p6Group)
+        const f2p7Group = pendingF2P7DecodeGroups.get(id);
+        if (!decGroup && !encGroup && !f2p6Group && !f2p7Group)
           return new Response("未找到分组", { status: 404 });
         const i = parseInt(idx);
+
+        if (f2p7Group) {
+          if (isNaN(i) || i >= f2p7Group.entries.length)
+            return new Response("索引无效", { status: 400 });
+          const fileName = f2p7Group.entries[i].name || "file.bin";
+          const hash = await computeFileHash(id, i);
+          fileRoutes.set(hash, { id, idx: i, kind: "f2p7-decode" });
+          return Response.redirect(
+            "/file/" + hash + "/" + encodeURIComponent(fileName),
+            302,
+          );
+        }
 
         if (f2p6Group) {
           if (isNaN(i) || i >= f2p6Group.entries.length)
@@ -432,6 +459,8 @@ self.addEventListener("fetch", async (event) => {
           return serveEncodeSegmentStream(route.id, route.idx);
         if (route.idx !== undefined && route.kind === "f2p6-decode")
           return serveF2P6DecodeStream(route.id, route.idx);
+        if (route.idx !== undefined && route.kind === "f2p7-decode")
+          return serveF2P7DecodeStream(route.id, route.idx);
         if (route.idx !== undefined)
           return serveGroupStream(route.id, route.idx);
         return serveStream(route.id);
@@ -842,54 +871,34 @@ async function serveGroupStream(id, idx, filename) {
   return new Response(stream, { headers });
 }
 
-// ── F2P6 解码准备 ──
-
-function handleF2P6DecodePrepare(event, msg) {
-  const {
-    id,
-    entries,
-    keyRaw,
-    indexBlob,
-    indexSegSalt,
-    dataInIndex,
-    indexDataPayloadOffset,
-    dataSegments,
-    chunkSize,
-  } = msg;
-  if (!id || !entries || !keyRaw || !indexBlob || !dataSegments) {
-    if (event.source)
-      event.source.postMessage({
-        type: "f2p6-decode-error",
-        id,
-        error: "参数不足",
-      });
-    return;
-  }
-
-  pendingF2P6DecodeGroups.set(id, {
-    entries,
-    keyRaw: new Uint8Array(keyRaw),
-    indexBlob,
-    indexSegSalt: new Uint8Array(indexSegSalt),
-    dataInIndex,
-    indexDataPayloadOffset,
-    dataSegments,
-    chunkSize,
-    dispatched: 0,
-  });
-
-  if (event.source) event.source.postMessage({ type: "f2p6-decode-ready", id });
-}
 
 // ═══════════════════════════════════════════════
 // F2P6 编码处理
 // ═══════════════════════════════════════════════
 
 /**
+ * 编码块大小（KB）。
+ *
+ * 块越大读文件次数越少，但内存峰值越高：一个块同时在飞的有 sink 输出缓冲、
+ * 加密输入、WebCrypto 内部拷贝、读缓冲，大约 4 倍块大小。低端机和 Safari
+ * 内存紧张时宁可慢也不能爆。默认取 2 MB，只在明确富余时升到 4 MB。
+ */
+function pickEncodeChunkKB() {
+  const mem = navigator.deviceMemory;
+  const cores = navigator.hardwareConcurrency || 2;
+  // 拿不到内存信息（Safari 等）：按核数估，宁小勿大
+  if (typeof mem !== "number") return cores >= 8 ? 2048 : 1024;
+  if (mem < 4) return 1024;
+  if (mem >= 16 && cores >= 8) return 4096;
+  return 2048;
+}
+
+/**
  * 处理 F2P6 编码请求
  */
 async function runEncode(event, msg) {
   const { files, password, targetBmpSize, chunkSize, jobId } = msg;
+  const format = msg.format === "f2p7" ? "f2p7" : "f2p6";
   if (!files || !files.length) {
     if (event.source)
       event.source.postMessage({
@@ -900,12 +909,13 @@ async function runEncode(event, msg) {
     return;
   }
 
-  try {
-    const segInfo = precomputeSegments(
-      files.map((f) => ({ name: f.name, size: f.size })),
-      targetBmpSize,
-    );
+  if (format === "f2p7") return runEncode7(event, msg);
 
+  try {
+    const specs = files.map((f) => ({ name: f.name, size: f.size }));
+    const segInfo = precomputeSegments(specs, targetBmpSize);
+
+    const startedAt = Date.now();
     const segSalt = crypto.getRandomValues(new Uint8Array(16));
     const iter = 10000;
     const encKey = await deriveEncKey(password, segSalt, iter);
@@ -919,20 +929,24 @@ async function runEncode(event, msg) {
       0,
       128,
     );
-    const encMagic = emFull.subarray(0, 4);
-    const fileEntries = buildFileEntriesFromFiles(files, segInfo.nameBufs);
 
     jobs.set(jobId, {
       kind: "encode",
       files,
       password,
       targetBmpSize,
-      chunkSize,
+      // 编码器内部的块粒度，单位字节。用户设了 ≥1MB 就尊重，但不超设备上限；
+      // 设得更小时忽略——那个量级下读文件的固定开销会主导，反而更慢。
+      chunkSize:
+        (chunkSize >= 1024 ? Math.min(chunkSize, pickEncodeChunkKB()) : pickEncodeChunkKB()) * 1024,
       segInfo,
       encKey,
       segSalt,
       iter,
       indexSalt,
+      encMagic: emFull.subarray(0, 4),
+      fileEntries: buildFileEntriesFromFiles(files, segInfo.nameBufs),
+      fileIndex: buildFileIndex(files),
       status: "running",
       progress: 0,
       cancelled: false,
@@ -940,8 +954,7 @@ async function runEncode(event, msg) {
       fileNames: files.map((f) => f.name),
       totalFiles: files.length,
       label: files.length + " 个文件编码",
-      encMagic,
-      fileEntries,
+      startedAt,
     });
 
     postToClients({
@@ -993,6 +1006,90 @@ async function runEncode(event, msg) {
 }
 
 /**
+ * 处理 F2P7 编码请求。不派生 key —— encodeIndexSegment7 内部会做，
+ * 并把 key / batchId / indexMaterial 回写到 job 供数据卷复用。
+ */
+async function runEncode7(event, msg) {
+  const { files, password, targetBmpSize, chunkSize, jobId } = msg;
+  try {
+    const specs = files.map((f) => ({ name: f.name, size: f.size }));
+    const segInfo = precomputeSegments7(specs, targetBmpSize);
+    const startedAt = Date.now();
+    const chunkKB =
+      chunkSize >= 1024
+        ? Math.min(chunkSize, pickEncodeChunkKB())
+        : pickEncodeChunkKB();
+
+    const job = {
+      kind: "encode",
+      format: "f2p7",
+      files,
+      fileTable: segInfo.fileTable,
+      password,
+      targetBmpSize,
+      segInfo,
+      chunkCap: chunkKB * 1024,
+      status: "running",
+      progress: 0,
+      cancelled: false,
+      currentFile: "",
+      fileNames: files.map((f) => f.name),
+      totalFiles: files.length,
+      label: files.length + " 个文件编码",
+      startedAt,
+    };
+    jobs.set(jobId, job);
+
+    postToClients({
+      type: "job-new",
+      jobId,
+      kind: "encode",
+      status: "running",
+      progress: 0,
+      totalFiles: files.length,
+      label: files.length + " 个文件编码",
+    });
+
+    const segs = segInfo.segments;
+    const prefixSum = [0];
+    for (let i = 1; i < segs.length; i++)
+      prefixSum[i] = prefixSum[i - 1] + segs[i - 1].dataSize;
+
+    pendingEncodeGroups.set(jobId, {
+      jobId,
+      format: "f2p7",
+      segCount: segs.length,
+      segments: segs,
+      pending: new Array(segs.length).fill(null),
+      encodingStarted: false,
+      prefixSum,
+    });
+
+    if (event.source)
+      event.source.postMessage({
+        type: "encode-ready",
+        jobId,
+        segCount: segs.length,
+        segments: segs.map((s) => ({
+          segID: s.segID,
+          type: s.isIndex ? "index" : "data",
+          dataSize: s.dataSize,
+          payloadSize: s.C,
+        })),
+        totalSize: segInfo.fileTotalData,
+      });
+  } catch (e) {
+    console.error("F2P7 编码准备失败", e);
+    if (event.source)
+      event.source.postMessage({
+        type: "encode-error",
+        jobId,
+        error: e.message,
+      });
+  }
+}
+
+/**
  * 编码分卷流式响应 — 被 /file/<hash>/<filename> 调用
  */
 async function serveEncodeSegmentStream(id, idx) {
@@ -1033,7 +1130,11 @@ async function serveEncodeSegmentStream(id, idx) {
 
   const stream = await streamPromise;
 
-  const totalSize = 54 + 8 + segInfo.payloadSize;
+  // F2P7 实际文件长 = bfOffBits + C（bfOffBits 已含表密文长）
+  const totalSize =
+    group.format === "f2p7"
+      ? segInfo.bfOffBits + segInfo.C
+      : 54 + 8 + segInfo.payloadSize;
   const headers = new Headers({
     "Content-Type": "image/bmp",
     "Content-Disposition": 'attachment; filename="' + fileName + '"',
@@ -1126,7 +1227,12 @@ async function encodeSegmentsSequentially(id) {
                 total: totalData,
                 done: Math.round(overall * totalData),
                 currentFile:
-                  "[" + (i + 1) + "/" + totalSegs + "] " + segInfo.type,
+                  "[" +
+                  (i + 1) +
+                  "/" +
+                  totalSegs +
+                  "] " +
+                  (segInfo.type || (segInfo.isIndex ? "index" : "data")),
               });
             }
           };
@@ -1136,16 +1242,16 @@ async function encodeSegmentsSequentially(id) {
             return;
           }
 
-          if (segInfo.segID === 0) {
-            await encodeIndexSegment(segInfo, job, push, closeStream, {
-              onProgress: reportProgress,
-              isCancelled,
-            });
+          const encOpts = { onProgress: reportProgress, isCancelled };
+          if (group.format === "f2p7") {
+            if (segInfo.isIndex)
+              await encodeIndexSegment7(segInfo, job, push, closeStream, encOpts);
+            else
+              await encodeDataSegment7(segInfo, job, push, closeStream, encOpts);
+          } else if (segInfo.segID === 0) {
+            await encodeIndexSegment(segInfo, job, push, closeStream, encOpts);
           } else {
-            await encodeDataSegment(segInfo, job, push, closeStream, {
-              onProgress: reportProgress,
-              isCancelled,
-            });
+            await encodeDataSegment(segInfo, job, push, closeStream, encOpts);
           }
 
           // 编码函数可能因取消提前返回（不抛异常），检测后错误终止流
@@ -1182,7 +1288,13 @@ async function encodeSegmentsSequentially(id) {
   if (!job.cancelled) {
     job.status = "done";
     job.progress = 100;
-    postToClients({ type: "job-done", jobId: id, kind: "encode" });
+    job.elapsed = job.startedAt ? Date.now() - job.startedAt : null;
+    postToClients({
+      type: "job-done",
+      jobId: id,
+      kind: "encode",
+      elapsed: job.elapsed,
+    });
   } else {
     job.status = "cancelled";
   }
@@ -1271,6 +1383,184 @@ async function serveF2P6DecodeStream(id, idx) {
         while (offset < fileSize && !job.cancelled) {
           const take = Math.min(CHUNK, fileSize - offset);
           const chunk = await extractFileDataRange(
+            indexInfo,
+            dataSegments,
+            idx,
+            offset,
+            take,
+          );
+          if (job.cancelled) break;
+          if (chunk.length === 0) break;
+          controller.enqueue(chunk);
+          offset += chunk.length;
+          const pct = Math.min(100, Math.round((offset / fileSize) * 100));
+          if (pct !== job.progress) {
+            job.progress = pct;
+            postToClients({
+              type: "job-progress",
+              jobId: gjId,
+              progress: pct,
+              done: offset,
+              total: fileSize,
+              currentFile: entry.name,
+            });
+          }
+        }
+        if (!job.cancelled) {
+          controller.close();
+          job.status = "done";
+          job.progress = 100;
+          postToClients({
+            type: "job-done",
+            jobId: gjId,
+            kind: "decode",
+            fileName: entry.name,
+            size: fileSize,
+          });
+        }
+      } catch (e) {
+        controller.error(e);
+        job.status = "error";
+        job.error = e.message;
+        postToClients({ type: "job-error", jobId: gjId, error: e.message });
+      }
+    },
+    cancel() {
+      job.cancelled = true;
+      job.status = "cancelled";
+      postToClients({ type: "job-update", jobId: gjId, status: "cancelled" });
+    },
+  });
+
+  return new Response(stream, { headers });
+}
+
+// ═══════════════════════════════════════════════
+// F2P7 解码处理
+// ═══════════════════════════════════════════════
+
+/**
+ * 准备 F2P7 解码分组。payload 与 F2P6 同形：
+ *   { id, entries, keyRaw, indexBlob, dataSegments: [{ segID, blob }] }
+ * keyRaw 是 AES-GCM 的 32 字节原始 key，这里导入成 CryptoKey 供
+ * extractFileDataRange7 使用（不要再在别处 importKey）。
+ */
+async function handleF2P7DecodePrepare(event, msg) {
+  const { id, entries, keyRaw, indexBlob, dataSegments } = msg;
+  if (!id || !entries || !entries.length || !indexBlob) {
+    if (event.source)
+      event.source.postMessage({
+        type: "f2p7-decode-error",
+        id,
+        error: "参数不足",
+      });
+    return;
+  }
+  try {
+    // F2P7 的 key 是 AES-GCM：这里只导入 CryptoKey，不重算 KDF。
+    // 表已在主线程用密码解开（entries 传入），SW 侧只需按头重建 indexInfo
+    // 与 dataSegments，因此不在这里解表、也不需要密码。
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new Uint8Array(keyRaw),
+      { name: "AES-GCM" },
+      false,
+      ["decrypt"],
+    );
+    pendingF2P7DecodeGroups.set(id, {
+      entries,
+      key,
+      indexBlob,
+      dataSegments: dataSegments || [],
+      dispatched: 0,
+    });
+    if (event.source)
+      event.source.postMessage({ type: "f2p7-decode-ready", id });
+  } catch (e) {
+    if (event.source)
+      event.source.postMessage({
+        type: "f2p7-decode-error",
+        id,
+        error: e.message,
+      });
+  }
+}
+
+/**
+ * F2P7 解码流式响应 — 被 /file/<hash>/<filename> 调用。
+ * 按 512 KiB 块循环 extractFileDataRange7 流式输出。
+ */
+async function serveF2P7DecodeStream(id, idx) {
+  const group = pendingF2P7DecodeGroups.get(id);
+  if (!group) return new Response("任务不存在", { status: 404 });
+
+  const entry = group.entries[idx];
+  if (!entry) return new Response("索引无效", { status: 400 });
+
+  group.dispatched = (group.dispatched || 0) + 1;
+  if (group.dispatched >= group.entries.length)
+    pendingF2P7DecodeGroups.delete(id);
+
+  // 用 decodeHeader7 从 54 字节头重建索引卷的 indexInfo
+  const ih = await decodeHeader7(group.indexBlob);
+  const indexInfo = {
+    key: group.key,
+    entries: group.entries,
+    dataInIndex: ih.dataLen,
+    bfOffBits: ih.bfOffBits,
+    w: ih.w,
+    h: ih.h,
+    material: ih.material,
+    batchId: ih.batchId,
+    segID: 0,
+    C: ih.C,
+    dataCipherLen: ih.C,
+    blob: group.indexBlob,
+  };
+
+  // 各数据卷：读头并比对 batchId，重建 { segID, dataSize, bfOffBits, material, C, blob }
+  const dataSegments = [];
+  for (const seg of group.dataSegments || []) {
+    const dh = await decodeHeader7(seg.blob);
+    if (dh.segID === 0) continue;
+    if ((dh.batchId >>> 0) !== (indexInfo.batchId >>> 0))
+      throw new Error("E_BATCH: 分卷 batchId 不一致（卷 " + dh.segID + "）");
+    dataSegments.push({
+      segID: dh.segID,
+      dataSize: dh.dataLen,
+      bfOffBits: dh.bfOffBits,
+      material: dh.material,
+      C: dh.C,
+      blob: seg.blob,
+    });
+  }
+  dataSegments.sort((a, b) => a.segID - b.segID);
+
+  const fileSize = entry.size;
+  const headers = attachHdr();
+  if (fileSize) headers.set("Content-Length", String(fileSize));
+
+  const gjId = id + "_" + idx;
+  const job = {
+    kind: "decode",
+    status: "running",
+    progress: 0,
+    currentFile: entry.name,
+    label: entry.name,
+    totalFiles: 1,
+  };
+  jobs.set(gjId, job);
+  postToClients({ type: "job-new", jobId: gjId, ...job });
+
+  const CHUNK = 512 * 1024;
+  const stream = new ReadableStream({
+    async start(controller) {
+      postToClients({ type: "job-start", jobId: gjId });
+      try {
+        let offset = 0;
+        while (offset < fileSize && !job.cancelled) {
+          const take = Math.min(CHUNK, fileSize - offset);
+          const chunk = await extractFileDataRange7(
             indexInfo,
             dataSegments,
             idx,

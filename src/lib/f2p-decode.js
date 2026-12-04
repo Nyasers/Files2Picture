@@ -30,7 +30,23 @@ export {
 
 // ── 快速检测 ──
 
+/** F2P7 的标识在 BMP 头 bfReserved1（offset 6），不在像素区，单独判 */
+async function detectF2P7(file) {
+  try {
+    if (file.size < 54) return null;
+    const head = new Uint8Array(await file.slice(0, 54).arrayBuffer());
+    if (head[0] !== 0x42 || head[1] !== 0x4d) return null;
+    const v = new DataView(head.buffer, head.byteOffset, head.byteLength);
+    if (v.getUint16(6, true) !== 0x0721) return null;
+    return "BMP · " + v.getUint16(28, true) + "-bit · F2P7";
+  } catch {
+    return null;
+  }
+}
+
 export async function quickDetect(file) {
+  const f7 = await detectF2P7(file);
+  if (f7) return f7;
   try {
     const m = await readBmpHeader(file);
     // 先试 BGRA 原生（F2P4）

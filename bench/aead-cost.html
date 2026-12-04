@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<title>AEAD 成本 — 浏览器实测</title>
+<style>
+  body { font: 14px/1.6 ui-monospace, Consolas, monospace; background: #111; color: #ddd; padding: 24px; }
+  h1 { font-size: 16px; color: #8fd; }
+  table { border-collapse: collapse; margin: 12px 0 20px; }
+  td, th { border: 1px solid #333; padding: 4px 10px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  #log { color: #888; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>AEAD 成本 — CTR vs GCM vs 搬运</h1>
+<div id="log">running…</div>
+<script type="module">
+const MB = Number(new URL(location.href).searchParams.get("mb") || 64);
+const TOTAL = MB * 1048576;
+const ROUNDS = 3;
+const log = (s) => { document.getElementById("log").textContent += "\n" + s; };
+const rows = [];
+function render() {
+  const t = document.createElement("table");
+  t.innerHTML = "<tr><th>项目</th><th>ms</th><th>MB/s</th><th>备注</th></tr>" +
+    rows.map((r) => `<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td><td>${r[3] || ""}</td></tr>`).join("");
+  document.querySelectorAll("table").forEach((e) => e.remove());
+  document.body.insertBefore(t, document.getElementById("log"));
+}
+function row(name, ms, extra) {
+  rows.push([name, ms.toFixed(1), (MB / (ms / 1000)).toFixed(0), extra || ""]);
+  render();
+}
+
+const { aesEncrypt, deriveEncKey } = await import("../src/lib/f2p-core.js");
+
+// 造数据
+const data = new Uint8Array(TOTAL);
+{
+  const seed = new Uint8Array(65536);
+  for (let off = 0; off < TOTAL; off += seed.length) {
+    crypto.getRandomValues(seed);
+    data.set(seed.subarray(0, Math.min(seed.length, TOTAL - off)), off);
+  }
+}
+log(`data ${MB} MB 就绪`);
+
+async function timeIt(name, fn, extra) {
+  await fn();
+  let best = Infinity;
+  for (let r = 0; r < ROUNDS; r++) {
+    const t = performance.now();
+    await fn();
+    best = Math.min(best, performance.now() - t);
+  }
+  row(name, best, extra);
+  return best;
+}
+
+// PBKDF2
+const salt = crypto.getRandomValues(new Uint8Array(16));
+const pbMs = await timeIt("PBKDF2 10000", async () => {
+  await deriveEncKey("pw", salt, 10000);
+});
+
+// 搬运
+const out = new Uint8Array(2 * 1048576);
+const cpMs = await timeIt("memcpy 2MB 块", async () => {
+  for (let off = 0; off < TOTAL; off += out.length) out.set(data.subarray(off, off + out.length));
+});
+
+const keyCtr = await deriveEncKey("pw", salt, 1000);
+
+// AES-CTR 2MB（现状路径）
+const CTR = 2 * 1048576;
+const ctrMs = await timeIt("AES-CTR 2MB/blk", async () => {
+  const ctr = new Uint8Array(16);
+  for (let off = 0; off < TOTAL; off += CTR) {
+    await aesEncrypt(data.subarray(off, Math.min(off + CTR, TOTAL)), keyCtr, ctr, 1 + (off >> 4), 128);
+  }
+});
+
+async function ctrPass(blockBytes, label) {
+  return timeIt(label, async () => {
+    const ctr = new Uint8Array(16);
+    for (let off = 0; off < TOTAL; off += blockBytes) {
+      await aesEncrypt(data.subarray(off, Math.min(off + blockBytes, TOTAL)), keyCtr, ctr, 1 + (off >> 4), 128);
+    }
+  });
+}
+const ctr256 = await ctrPass(262144, "AES-CTR 256KB/blk");
+const ctr64 = await ctrPass(65536, "AES-CTR 64KB/blk");
+
+// AES-GCM
+const keyGcm = await crypto.subtle.importKey("raw", crypto.getRandomValues(new Uint8Array(32)), "AES-GCM", false, ["encrypt", "decrypt"]);
+async function gcmPass(blockBytes, label) {
+  return timeIt(label, async () => {
+    const iv = new Uint8Array(12);
+    let seq = 0;
+    for (let off = 0; off < TOTAL; off += blockBytes) {
+      new DataView(iv.buffer).setUint32(8, seq++, false);
+      await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv, tagLength: 128 },
+        keyGcm,
+        data.subarray(off, Math.min(off + blockBytes, TOTAL)),
+      );
+    }
+  });
+}
+const gcm2 = await gcmPass(2 * 1048576, "AES-GCM 2MB/blk");
+const gcm256 = await gcmPass(262144, "AES-GCM 256KB/blk");
+const gcm64 = await gcmPass(65536, "AES-GCM 64KB/blk");
+
+// 明文路径（只搬运，不加密）
+row("明文路径合计", cpMs + pbMs * 0, "= memcpy + 无 AES");
+
+log("");
+log(`2MB    GCM/CTR = ${(gcm2 / ctrMs).toFixed(3)}x`);
+log(`256KB  GCM/CTR = ${(gcm256 / ctr256).toFixed(3)}x`);
+log(`64KB   GCM/CTR = ${(gcm64 / ctr64).toFixed(3)}x`);
+log(`CTR+PBKDF2 ${(ctrMs + pbMs).toFixed(1)} ms  →  明文 ${cpMs.toFixed(1)} ms，省 ${(ctrMs + pbMs - cpMs).toFixed(1)} ms`);
+window.__bench = { MB, rows, done: true };
+log("DONE");
+</script>
+</body>
+</html>

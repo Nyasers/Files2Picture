@@ -1,0 +1,372 @@
+// ═══════════════════════════════════════════════
+// F2P7 编解码测试（node:test + node:assert）
+// ═══════════════════════════════════════════════
+"use strict";
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
+
+// 测试环境补上 WebCrypto（Node 的 globalThis.crypto 未必有 subtle）
+if (!globalThis.crypto || !globalThis.crypto.subtle) {
+  globalThis.crypto = webcrypto;
+}
+
+import {
+  encodeAll,
+  precomputeSegments,
+  chooseGeometry,
+  dataCipherLen,
+  buildFileTable,
+} from "../src/lib/coders/f2p7-encode.js";
+import {
+  decodeHeader,
+  decodeIndexSegment,
+  verifyDataSegment,
+  extractFileData,
+  extractFileDataRange,
+  decodeAll,
+  validatePath,
+} from "../src/lib/coders/f2p7-decode.js";
+import {
+  encodeVarint,
+  decodeVarint,
+  F2P7_MARK,
+  BLOCK_CIPHER,
+  BLOCK_SIZE,
+} from "../src/lib/coders/f2p7-const.js";
+
+// ── 工具 ────────────────────────────────────────
+
+function mkFile(name, bytes) {
+  return new File([bytes], name);
+}
+
+/** 可复现伪随机字节 */
+function rnd(n, seed = 1) {
+  const u = new Uint8Array(n);
+  let s = seed >>> 0;
+  for (let i = 0; i < n; i++) {
+    s = (Math.imul(s, 1103515245) + 12345) >>> 0;
+    u[i] = (s >>> 16) & 0xff;
+  }
+  return u;
+}
+function seq(n, seed = 0) {
+  const u = new Uint8Array(n);
+  for (let i = 0; i < n; i++) u[i] = (i + seed) & 0xff;
+  return u;
+}
+function eqBytes(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/** 从 blob（Uint8Array 或 Blob）头读出 bfSize / bfOffBits 等原始字段 */
+async function rawHeader(blob) {
+  const arr = blob instanceof Uint8Array
+    ? blob.subarray(0, 54)
+    : new Uint8Array(await blob.slice(0, 54).arrayBuffer());
+  const v = new DataView(arr.buffer, arr.byteOffset, arr.byteLength);
+  return {
+    bfSize: v.getUint32(2, true),
+    bfReserved1: v.getUint16(6, true),
+    bfReserved2: v.getUint16(8, true),
+    bfOffBits: v.getUint32(10, true),
+    w: v.getInt32(18, true),
+    h: v.getInt32(22, true),
+    batchId: v.getUint32(34, true),
+    segID: v.getUint32(50, true),
+  };
+}
+
+// ── 1. 往返：单文件不同大小 ─────────────────────
+
+test("单文件往返：1 字节", async () => {
+  const data = new Uint8Array([0x5a]);
+  const r = await encodeAll([mkFile("one.bin", data)], "pw", 0);
+  const d = await decodeAll(r.blobs, "pw");
+  assert.equal(d.files.length, 1);
+  assert.equal(d.files[0].name, "one.bin");
+  assert.ok(eqBytes(d.files[0].data, data));
+});
+
+test("单文件往返：1 KiB", async () => {
+  const data = seq(1024, 3);
+  const r = await encodeAll([mkFile("k.bin", data)], "pw", 0);
+  const d = await decodeAll(r.blobs, "pw");
+  assert.ok(eqBytes(d.files[0].data, data));
+});
+
+test("单文件往返：1 MiB", async () => {
+  const data = rnd(1024 * 1024, 7);
+  const r = await encodeAll([mkFile("mib.bin", data)], "pw", 0);
+  const d = await decodeAll(r.blobs, "pw");
+  assert.ok(eqBytes(d.files[0].data, data));
+});
+
+test("单文件往返：64 MiB", async () => {
+  const N = 64 * 1024 * 1024;
+  const data = rnd(N, 11);
+  const r = await encodeAll([mkFile("big64.bin", data)], "pw", 0);
+  const d = await decodeAll(r.blobs, "pw");
+  assert.ok(eqBytes(d.files[0].data, data));
+});
+
+// ── 2. 多文件调拨往返 ───────────────────────────
+
+test("多文件往返：10 个不同大小", async () => {
+  const specs = [
+    ["a.txt", 1],
+    ["b.txt", 17],
+    ["c.bin", 300],
+    ["d.bin", 4096],
+    ["e.bin", 65537],
+    ["f.dat", 100000],
+    ["g.dat", 524288],
+    ["h.dat", 524289],
+    ["i.dat", 1000000],
+    ["j.dat", 3],
+  ];
+  const contents = specs.map(([, sz], i) => rnd(sz, i + 1));
+  const files = specs.map(([n], i) => mkFile(n, contents[i]));
+  const r = await encodeAll(files, "multi-pass", 0);
+  const d = await decodeAll(r.blobs, "multi-pass");
+  assert.equal(d.files.length, specs.length);
+  for (let i = 0; i < specs.length; i++) {
+    assert.equal(d.files[i].name, specs[i][0]);
+    assert.equal(d.files[i].size, specs[i][1]);
+    assert.ok(
+      eqBytes(d.files[i].data, contents[i]),
+      "文件 " + specs[i][0] + " 不符",
+    );
+  }
+});
+
+// ── 3. 多卷往返 ─────────────────────────────────
+
+test("多卷：目标 1MB 喂 5MB 数据", async () => {
+  const TARGET = 1024 * 1024;
+  const data = rnd(5 * 1024 * 1024, 21);
+  const r = await encodeAll([mkFile("multi.dat", data)], "pw", TARGET);
+  assert.ok(r.blobs.length > 1, "应切成多卷，实际 " + r.blobs.length);
+  for (let i = 0; i < r.blobs.length; i++) {
+    assert.ok(
+      r.blobs[i].length <= TARGET,
+      "卷 " + i + " 大小 " + r.blobs[i].length + " 超过目标 " + TARGET,
+    );
+  }
+  const d = await decodeAll(r.blobs, "pw");
+  assert.ok(eqBytes(d.files[0].data, data));
+});
+
+test("多卷：多个文件跨卷", async () => {
+  const TARGET = 512 * 1024;
+  const contents = [];
+  const files = [];
+  for (let i = 0; i < 6; i++) contents.push(rnd(150000, i + 5));
+  for (let i = 0; i < 6; i++) files.push(mkFile("file" + i, contents[i]));
+  const r = await encodeAll(files, "pw", TARGET);
+  assert.ok(r.blobs.length >= 2, "应切成多卷");
+  const d = await decodeAll(r.blobs, "pw");
+  for (let i = 0; i < files.length; i++) {
+    assert.ok(eqBytes(d.files[i].data, contents[i]), "文件 " + i + " 不符");
+  }
+});
+
+// ── 4. C < 1024 的小卷 ──────────────────────────
+
+test("C<1024 小卷：几十字节 + 小目标分卷能编能解", async () => {
+  const data = rnd(50, 33);
+  const r = await encodeAll([mkFile("s.bin", data)], "pw", 200);
+  assert.ok(
+    r.segInfo.segments[0].C < 1024,
+    "C 应 < 1024，实际 " + r.segInfo.segments[0].C,
+  );
+  const d = await decodeAll(r.blobs, "pw");
+  assert.ok(eqBytes(d.files[0].data, data));
+});
+
+test("C<1024：chooseGeometry 直接验证", () => {
+  // C 的最小值是 16（0 字节文件），其余都 >=16
+  for (const C of [16, 17, 66, 100, 400, 1023]) {
+    const { w, h, tail } = chooseGeometry(C);
+    assert.equal(h, 1);
+    assert.equal(w, Math.max(1, Math.floor(C / 4)));
+    assert.equal(tail, C - 4 * w * h);
+    assert.ok(tail >= 0 && tail < 4 * w + 1);
+  }
+});
+
+// ── 5. 错密码 ───────────────────────────────────
+
+test("错密码：抛认证失败", async () => {
+  const r = await encodeAll([mkFile("x.bin", rnd(2000, 5))], "correct-horse", 0);
+  await assert.rejects(
+    () => decodeAll(r.blobs, "wrong-pass"),
+    (e) => {
+      assert.match(e.message, /E_KEY|认证失败|密码/);
+      return true;
+    },
+  );
+});
+
+// ── 6. 篡改数据字节 ─────────────────────────────
+
+test("篡改一个数据字节：抛错", async () => {
+  const r = await encodeAll([mkFile("x.bin", rnd(100000, 9))], "pw", 0);
+  const blob = r.blobs[0];
+  const hdr = await rawHeader(blob);
+  const blob2 = new Uint8Array(blob);
+  const pos = hdr.bfOffBits + 500;
+  blob2[pos] ^= 0xff;
+  await assert.rejects(
+    () => decodeAll([blob2], "pw"),
+    (e) => {
+      assert.match(e.message, /E_BLOCK|认证失败/);
+      return true;
+    },
+  );
+});
+
+test("篡改表段一个字节：抛错（E_KEY）", async () => {
+  const r = await encodeAll([mkFile("x.bin", rnd(1000, 9))], "pw", 0);
+  const blob = new Uint8Array(r.blobs[0]);
+  blob[60] ^= 0xff;
+  await assert.rejects(
+    () => decodeAll([blob], "pw"),
+    (e) => {
+      assert.match(e.message, /E_KEY|认证失败/);
+      return true;
+    },
+  );
+});
+
+// ── 7. 截断 ─────────────────────────────────────
+
+test("截断文件：抛错", async () => {
+  const r = await encodeAll([mkFile("x.bin", rnd(300000, 13))], "pw", 0);
+  const blob = r.blobs[0];
+  const trunc = blob.slice(0, blob.length - 5000);
+  await assert.rejects(() => decodeAll([trunc], "pw"));
+});
+
+// ── 8. bfSize 与尾巴 ────────────────────────────
+
+test("bfSize = bfOffBits + 4wh，实际 − bfSize = 尾巴，且尾巴 < 4w", async () => {
+  for (const size of [1024, 1024 * 1024, 64 * 1024 * 1024 - 12345]) {
+    const r = await encodeAll([mkFile("x.bin", rnd(size, 3))], "pw", 0);
+    const blob = r.blobs[0];
+    const h = await decodeHeader(blob);
+    const raw = await rawHeader(blob);
+    const tail = blob.length - raw.bfSize;
+    assert.equal(raw.bfSize - raw.bfOffBits, 4 * h.w * h.h, "bfSize-bfOffBits 应=4wh");
+    assert.equal(tail, h.C - 4 * h.w * h.h, "尾巴应=C-4wh");
+    assert.equal(h.C, blob.length - raw.bfOffBits);
+    assert.ok(tail >= 0 && tail < 4 * h.w, "尾巴应落在 [0,4w)");
+    assert.ok(4 * h.w * h.h <= h.C);
+  }
+});
+
+// ── 9. 0 字节文件 ───────────────────────────────
+
+test("0 字节文件往返", async () => {
+  const r = await encodeAll([mkFile("empty.txt", new Uint8Array(0))], "pw", 0);
+  const d = await decodeAll(r.blobs, "pw");
+  assert.equal(d.files.length, 1);
+  assert.equal(d.files[0].name, "empty.txt");
+  assert.equal(d.files[0].size, 0);
+  assert.equal(d.files[0].data.length, 0);
+});
+
+test("0 字节文件：BMP 几何合法（bfSize=bfOffBits+4wh, 尾巴0, w=4, h=1）", async () => {
+  const r = await encodeAll([mkFile("empty.bin", new Uint8Array(0))], "pw", 0);
+  const blob = r.blobs[0];
+  const h = await decodeHeader(blob);
+  const raw = await rawHeader(blob);
+  const tail = blob.length - raw.bfSize;
+  // 数据段最少一块 => C = 16，几何走进小卷分支
+  assert.equal(h.C, 16, "C 应为 16（一块空 tag）");
+  assert.equal(h.w, 4, "w 应为 4");
+  assert.equal(h.h, 1, "h 应为 1");
+  assert.equal(raw.bfSize, raw.bfOffBits + 4 * h.w * h.h, "bfSize 应=bfOffBits+4wh");
+  assert.equal(tail, 0, "尾巴应为 0");
+  assert.equal(h.dataLen, 0, "dataLen 应为 0");
+});
+
+test("0 字节文件 + 非空文件混合", async () => {
+  const midData = rnd(5000, 2);
+  const files = [
+    mkFile("empty1", new Uint8Array(0)),
+    mkFile("data", midData),
+    mkFile("empty2", new Uint8Array(0)),
+  ];
+  const r = await encodeAll(files, "pw", 0);
+  const d = await decodeAll(r.blobs, "pw");
+  assert.equal(d.files[0].data.length, 0);
+  assert.ok(eqBytes(d.files[1].data, midData));
+  assert.equal(d.files[2].data.length, 0);
+});
+
+// ── 附加：头部字段与 varint ─────────────────────
+
+test("BMP 头字段挪用符合规格", async () => {
+  const r = await encodeAll([mkFile("x.bin", rnd(5000, 4))], "pw", 0);
+  const raw = await rawHeader(r.blobs[0]);
+  const h = await decodeHeader(r.blobs[0]);
+  assert.equal(raw.bfReserved1, F2P7_MARK);
+  assert.equal(raw.bfReserved2, 0x0000);
+  assert.equal(raw.segID, 0);
+  assert.equal(raw.bfOffBits, 54 + h.tableCipherLen);
+});
+
+test("varint 边界往返", () => {
+  const cases = [0, 1, 127, 128, 255, 16383, 16384, 2 ** 32, 2 ** 40, Number.MAX_SAFE_INTEGER];
+  for (const v of cases) {
+    const enc = encodeVarint(v);
+    const { value, offset } = decodeVarint(enc, 0);
+    assert.equal(value, v);
+    assert.equal(offset, enc.length);
+  }
+});
+
+test("dataCipherLen / 分卷划分自洽", () => {
+  // 数据段最少一块：dataLen=0 也是 16 字节 tag
+  assert.equal(dataCipherLen(0), 16);
+  assert.equal(dataCipherLen(1), 17);
+  assert.equal(dataCipherLen(BLOCK_SIZE), BLOCK_SIZE + 16);
+  assert.equal(dataCipherLen(BLOCK_SIZE + 1), BLOCK_SIZE + 1 + 32);
+});
+
+test("extractFileDataRange 取区间正确", async () => {
+  const data = seq(10000, 1);
+  const r = await encodeAll([mkFile("r.bin", data)], "pw", 0);
+  const idx = await decodeIndexSegment(r.blobs[0], "pw");
+  const seg = await extractFileDataRange(idx, [], 0, 100, 500);
+  assert.ok(eqBytes(seg, data.subarray(100, 600)));
+});
+
+test("validatePath 拒绝非法路径", () => {
+  assert.equal(validatePath("ok.txt"), null);
+  assert.ok(validatePath("a/b"));
+  assert.ok(validatePath("a\\b"));
+  assert.ok(validatePath(".."));
+  assert.ok(validatePath("../x"));
+  assert.ok(validatePath("C:evil"));
+  assert.ok(validatePath("con"));
+  assert.ok(validatePath("NUL.txt"));
+  assert.ok(validatePath("a\u0001b"));
+  assert.ok(validatePath("x".repeat(256)));
+});
+
+test("重名文件解码端保留（顺序不变）", async () => {
+  const c0 = rnd(100, 1);
+  const c1 = rnd(200, 2);
+  const files = [mkFile("dup.bin", c0), mkFile("dup.bin", c1)];
+  const r = await encodeAll(files, "pw", 0);
+  const d = await decodeAll(r.blobs, "pw");
+  assert.equal(d.files.length, 2);
+  assert.ok(eqBytes(d.files[0].data, c0));
+  assert.ok(eqBytes(d.files[1].data, c1));
+});

@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<title>AES-CTR 吞吐：单线程 vs 多 Worker</title>
+<style>
+  body { font: 14px/1.6 ui-monospace, Consolas, monospace; background: #111; color: #ddd; padding: 24px; }
+  table { border-collapse: collapse; margin: 12px 0; }
+  td, th { border: 1px solid #333; padding: 4px 10px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  #log { color: #888; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>AES-CTR：单线程 vs 多 Worker</h1>
+<div id="log">running…</div>
+<script type="module">
+const MB_TOTAL = Number(new URL(location.href).searchParams.get("mb") || 64);
+const CHUNK_MB = Number(new URL(location.href).searchParams.get("chunk") || 4);
+const logEl = document.getElementById("log");
+const log = (s) => { logEl.textContent += "\n" + s; };
+const rows = [];
+function render() {
+  const t = document.createElement("table");
+  t.innerHTML = "<tr><th>配置</th><th>ms</th><th>MB/s</th><th>相对单线程</th></tr>" +
+    rows.map((r) => `<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td><td>${r[3]}</td></tr>`).join("");
+  document.querySelectorAll("table").forEach((e) => e.remove());
+  document.body.insertBefore(t, logEl);
+}
+
+const keyRaw = new Uint8Array(32);
+crypto.getRandomValues(keyRaw);
+const counter = new Uint8Array(16);
+
+const totalBytes = MB_TOTAL * 1024 * 1024;
+const chunk = CHUNK_MB * 1024 * 1024;
+
+let base = null;
+for (const workers of [1, 2, 4, 6, 8]) {
+  const per = Math.ceil(totalBytes / workers);
+  const list = [];
+  const t0 = performance.now();
+  await Promise.all(
+    Array.from({ length: workers }, () => {
+      return new Promise((resolve, reject) => {
+        const w = new Worker("./aes-worker.js", { type: "module" });
+        list.push(w);
+        w.onmessage = (e) => resolve(e.data);
+        w.onerror = (e) => reject(new Error(e.message || "worker error"));
+        w.postMessage({ bytes: per, keyRaw: Array.from(keyRaw), counter: Array.from(counter), chunk });
+      });
+    }),
+  );
+  const ms = performance.now() - t0;
+  list.forEach((w) => w.terminate());
+  const mbs = totalBytes / 1048576 / (ms / 1000);
+  if (base === null) base = mbs;
+  rows.push([`${workers} worker × ${(per / 1048576).toFixed(0)} MB`, ms.toFixed(0), mbs.toFixed(1), (mbs / base).toFixed(2) + "×"]);
+  render();
+  log(`workers=${workers} done`);
+}
+
+// 同线程内并发（对照：之前测过 x2 只到 506）
+const { aesEncrypt } = await import("/src/lib/f2p-core.js");
+const key = await crypto.subtle.importKey("raw", keyRaw, { name: "AES-CTR" }, false, ["encrypt"]);
+{
+  const buf = new Uint8Array(totalBytes);
+  crypto.getRandomValues(buf.subarray(0, 4096));
+  const t0 = performance.now();
+  for (let off = 0; off < totalBytes; off += chunk) {
+    await aesEncrypt(buf.subarray(off, Math.min(off + chunk, totalBytes)), key, counter, 1 + (off >> 4), 128);
+  }
+  const ms = performance.now() - t0;
+  const mbs = totalBytes / 1048576 / (ms / 1000);
+  rows.push(["主线程串行（对照）", ms.toFixed(0), mbs.toFixed(1), (mbs / base).toFixed(2) + "×"]);
+  render();
+}
+
+window.__bench = {
+  MB_TOTAL, CHUNK_MB, rows,
+  hardwareConcurrency: navigator.hardwareConcurrency,
+  deviceMemory: navigator.deviceMemory ?? null,
+  ua: navigator.userAgent.slice(0, 80),
+  done: true,
+};
+log("DONE cores=" + navigator.hardwareConcurrency + " mem=" + (navigator.deviceMemory ?? "?"));
+</script>
+</body>
+</html>

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<title>GCM 块大小扫描</title>
+<style>
+  body { font: 14px/1.6 ui-monospace, Consolas, monospace; background: #111; color: #ddd; padding: 24px; }
+  h1 { font-size: 16px; color: #8fd; }
+  table { border-collapse: collapse; margin: 12px 0 20px; }
+  td, th { border: 1px solid #333; padding: 4px 10px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  #log { color: #888; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>AES-GCM 块大小扫描 — 浏览器实测</h1>
+<div id="log">running…</div>
+<script type="module">
+const MB = Number(new URL(location.href).searchParams.get("mb") || 64);
+const TOTAL = MB * 1048576;
+const ROUNDS = 6;
+const log = (s) => { document.getElementById("log").textContent += "\n" + s; };
+const rows = [];
+function render() {
+  const t = document.createElement("table");
+  t.innerHTML = "<tr><th>块</th><th>ms</th><th>MB/s</th><th>tag 总量</th><th>tag 占比</th></tr>" +
+    rows.map((r) => `<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td><td>${r[3]}</td><td>${r[4]}</td></tr>`).join("");
+  document.querySelectorAll("table").forEach((e) => e.remove());
+  document.body.insertBefore(t, document.getElementById("log"));
+}
+
+const data = new Uint8Array(TOTAL);
+{
+  const seed = new Uint8Array(65536);
+  for (let off = 0; off < TOTAL; off += seed.length) {
+    crypto.getRandomValues(seed);
+    data.set(seed.subarray(0, Math.min(seed.length, TOTAL - off)), off);
+  }
+}
+log(`data ${MB} MB 就绪`);
+
+const key = await crypto.subtle.importKey(
+  "raw", crypto.getRandomValues(new Uint8Array(32)), "AES-GCM", false, ["encrypt"]);
+
+for (const KB of [256, 320, 384, 448, 512, 576, 640, 768]) {
+  const B = KB * 1024;
+  const run = async () => {
+    const iv = new Uint8Array(12);
+    let seq = 0;
+    for (let off = 0; off < TOTAL; off += B) {
+      new DataView(iv.buffer).setUint32(8, seq++, false);
+      await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv, tagLength: 128 },
+        key,
+        data.subarray(off, Math.min(off + B, TOTAL)),
+      );
+    }
+  };
+  await run();
+  let best = Infinity;
+  for (let r = 0; r < ROUNDS; r++) {
+    const t = performance.now();
+    await run();
+    best = Math.min(best, performance.now() - t);
+  }
+  const blocks = Math.ceil(TOTAL / B);
+  rows.push([
+    KB + " KiB",
+    best.toFixed(1),
+    (MB / (best / 1000)).toFixed(0),
+    blocks * 16 + " B",
+    (blocks * 16 / TOTAL * 100).toFixed(4) + "%",
+  ]);
+  render();
+}
+window.__bench = { MB, rows, done: true };
+log("DONE");
+</script>
+</body>
+</html>

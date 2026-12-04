@@ -1,0 +1,525 @@
+// ═══════════════════════════════════════════════
+// F2P7 编码器
+// ═══════════════════════════════════════════════
+//
+//  文件 = [54B BMP 头][文件表密文（整段一次 GCM）][像素区 4wh][尾巴]
+//
+//  · 表段：偏移 54 起，长 bfOffBits − 54，整段一次 GCM，nonce 序号固定
+//          0xFFFFFFFF，长度不受 512 KiB 约束。
+//  · 数据段：bfOffBits 起，每 512 KiB 一块，块序号 0..n−1，nonce 序号域独立。
+//  · 零拷贝写入器：先放 54 字节头，之后密文字节直接 set 进输出块并 push，
+//    像素区之后若还有尾巴则继续写，不截断。
+// ═══════════════════════════════════════════════
+"use strict";
+
+import { deriveEncKeyGcm, readChunk } from "../f2p-core.js";
+
+import {
+  F2P7_MARK,
+  F2P7_VERSION,
+  BLOCK_SIZE,
+  BLOCK_CIPHER,
+  BMP_HEADER_SIZE,
+  VERSION_PARAMS,
+  encodeVarint,
+} from "./f2p7-const.js";
+
+const DEFAULT_CHUNK_CAP = 4 * 1048576;
+
+/** 表段 nonce 序号（固定） */
+export const TABLE_NONCE_INDEX = 0xffffffff;
+
+// ── 密码学小工具（AES-GCM）─────────────────────
+
+/** 12 字节 nonce = material[0..8] || u32BE(域内序号) */
+export function buildNonce(material, counterIndex) {
+  const n = new Uint8Array(12);
+  n.set(material.subarray(0, 8), 0);
+  const idx = counterIndex >>> 0;
+  n[8] = (idx >>> 24) & 0xff;
+  n[9] = (idx >>> 16) & 0xff;
+  n[10] = (idx >>> 8) & 0xff;
+  n[11] = idx & 0xff;
+  return n;
+}
+
+export async function aesGcmEncrypt(plain, key, material, counterIndex) {
+  const nonce = buildNonce(material, counterIndex);
+  return new Uint8Array(
+    await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: nonce, tagLength: 128 },
+      key,
+      plain,
+    ),
+  );
+}
+
+export async function aesGcmDecrypt(cipher, key, material, counterIndex) {
+  const nonce = buildNonce(material, counterIndex);
+  return new Uint8Array(
+    await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: nonce, tagLength: 128 },
+      key,
+      cipher,
+    ),
+  );
+}
+
+// ── 通用字节工具 ────────────────────────────────
+
+export function concatBytes(parts) {
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out;
+}
+
+function randomBytes(n) {
+  return crypto.getRandomValues(new Uint8Array(n));
+}
+
+function randomU32() {
+  const b = crypto.getRandomValues(new Uint8Array(4));
+  return ((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]) >>> 0;
+}
+
+// ── 数据量 ↔ 密文长 ─────────────────────────────
+
+/**
+ * 一段明文数据（dataLen 字节）被切成 512 KiB 块做 GCM 后的密文总长。
+ *   每块 +16 字节 tag，块数 = ceil(dataLen / BLOCK_SIZE)。
+ */
+export function dataCipherLen(dataLen) {
+  // 数据段最少一块：dataLen=0 时也输出一个空明文块，密文 = 16 字节 tag
+  if (dataLen <= 0) return 16;
+  return dataLen + 16 * Math.ceil(dataLen / BLOCK_SIZE);
+}
+
+/** 给定密文预算 budget，能承载的最大明文数据量 */
+export function plainForCipherBudget(budget) {
+  if (budget < 16) return 0; // 装不下任何一个数据块（最小 16 字节 tag）
+  let lo = 0;
+  let hi = budget; // 明文不会超过预算
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (dataCipherLen(mid) <= budget) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+// ── 像素区几何 ──────────────────────────────────
+
+export const CANDIDATE_WIDTHS = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
+
+/**
+ * 由密文总长 C 选 w / h，使尾巴最短（SPEC §6）。
+ *   C < 1024：w = max(1, floor(C/4))、h = 1（C = 0 时像素区为空）。
+ * @returns {{ w: number, h: number, tail: number }}
+ */
+export function chooseGeometry(C) {
+  if (C < 1024) {
+    // C 最小为 16（数据段一个空块），w=4/h=1/尾巴 0 恒成立
+    const w = Math.max(1, Math.floor(C / 4));
+    const h = 1;
+    return { w, h, tail: C - 4 * w * h };
+  }
+  let best = null;
+  for (const w of CANDIDATE_WIDTHS) {
+    const h = Math.floor(C / (4 * w));
+    if (h < 1 || h > 65535) continue;
+    const tail = C - 4 * w * h;
+    if (best === null || tail < best.tail) best = { w, h, tail };
+  }
+  if (best === null) {
+    // 理论上 C≥1024 时 w=256 一定给出 h≥1，除非 C>256×4×65535 全超上限，
+    // 那时退回 h=65535 的最近宽度。
+    throw new Error("无法为 C=" + C + " 选出合法像素几何");
+  }
+  return best;
+}
+
+// ── BMP 头 ──────────────────────────────────────
+
+/**
+ * 构造 54 字节 F2P7 BMP 头。
+ * @param {{w:number,h:number,bfSize:number,bfOffBits:number,batchId:number,segID:number,material:Uint8Array}} p
+ */
+export function buildBmp7Header(p) {
+  const hdr = new Uint8Array(BMP_HEADER_SIZE);
+  const v = new DataView(hdr.buffer);
+  v.setUint8(0, 0x42);
+  v.setUint8(1, 0x4d);
+  // bfSize 是 32 位字段，超过 4 GiB 截断为 0xFFFFFFFF（解码端不看它）
+  v.setUint32(2, p.bfSize > 0xffffffff ? 0xffffffff : p.bfSize >>> 0, true);
+  v.setUint16(6, F2P7_MARK, true);
+  v.setUint16(8, F2P7_VERSION, true);
+  v.setUint32(10, p.bfOffBits >>> 0, true);
+  v.setUint32(14, 40, true);
+  v.setInt32(18, p.w, true);
+  v.setInt32(22, p.h, true);
+  v.setUint16(26, 1, true);
+  v.setUint16(28, 32, true);
+  v.setUint32(30, 0, true);
+  v.setUint32(34, p.batchId >>> 0, true);
+  // material 的 8 字节正好落在 offset 38..46（biXPelsPerMeter + biYPelsPerMeter）
+  hdr.set(p.material.subarray(0, 8), 38);
+  v.setUint32(46, 0, true);
+  v.setUint32(50, p.segID >>> 0, true);
+  return hdr;
+}
+
+// ── 零拷贝写入器 ────────────────────────────────
+
+/**
+ * 先写入 54 字节 BMP 头，之后 write() 的字节直接落进输出块，块满即 push。
+ * 不做任何截断/补零：写入多少就有多少，尾巴也会照常输出。
+ * @param {Uint8Array} headerBytes
+ * @param {(chunk: Uint8Array) => void} push
+ * @param {number} [chunkCap]
+ */
+export function createBmp7Sink(headerBytes, push, chunkCap) {
+  const cap = Math.max(65536, chunkCap || DEFAULT_CHUNK_CAP);
+  let buf = new Uint8Array(cap);
+  let off = headerBytes.length;
+  buf.set(headerBytes, 0);
+  let total = headerBytes.length;
+  let done = false;
+
+  function flush() {
+    if (off === 0) return;
+    push(off === buf.length ? buf : buf.subarray(0, off));
+    buf = new Uint8Array(cap);
+    off = 0;
+  }
+
+  return {
+    get written() {
+      return total;
+    },
+    write(src) {
+      if (done) throw new Error("BMP 流已结束");
+      let i = 0;
+      const n = src.length;
+      while (i < n) {
+        if (off === buf.length) flush();
+        const room = buf.length - off;
+        const take = room < n - i ? room : n - i;
+        if (take === n && i === 0) buf.set(src, off);
+        else buf.set(src.subarray(i, i + take), off);
+        off += take;
+        i += take;
+        total += take;
+      }
+    },
+    finish() {
+      if (done) return;
+      done = true;
+      flush();
+    },
+  };
+}
+
+// ── 文件表明文 ──────────────────────────────────
+
+/**
+ * 生成文件表明文：
+ *   [varint fileCount] ( [varint flags=0][varint size][varint pathLen][path] )*
+ * @param {{name:string,size:number}[]} files
+ */
+export function buildFileTable(files) {
+  const enc = new TextEncoder();
+  const parts = [encodeVarint(files.length)];
+  for (const f of files) {
+    const path = enc.encode(f.name);
+    parts.push(encodeVarint(0));
+    parts.push(encodeVarint(f.size));
+    parts.push(encodeVarint(path.length));
+    parts.push(path);
+  }
+  return concatBytes(parts);
+}
+
+// ── 全局文件数据读取（按全局偏移跨文件读）──────
+
+function buildStarts(files) {
+  const starts = new Float64Array(files.length + 1);
+  for (let i = 0; i < files.length; i++) starts[i + 1] = starts[i] + files[i].size;
+  return starts;
+}
+
+async function readGlobalData(files, starts, offset, length) {
+  const parts = [];
+  let remaining = length;
+  let off = offset;
+  // 定位起点
+  let i = 0;
+  let lo = 0;
+  let hi = files.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (starts[mid] <= off) lo = mid;
+    else hi = mid - 1;
+  }
+  i = lo;
+  while (remaining > 0 && i < files.length) {
+    const fileStart = off - starts[i];
+    if (fileStart >= files[i].size) {
+      i++;
+      continue;
+    }
+    const take = Math.min(files[i].size - fileStart, remaining);
+    parts.push(await readChunk(files[i], fileStart, fileStart + take, take));
+    remaining -= take;
+    off += take;
+    i++;
+  }
+  if (remaining > 0) throw new Error("读取文件数据不足: 仍缺 " + remaining + " 字节");
+  if (parts.length === 1) return parts[0];
+  return concatBytes(parts);
+}
+
+// ── 分卷划分 ────────────────────────────────────
+
+/**
+ * 规划分卷。
+ * @param {{name:string,size:number}[]} files
+ * @param {number} targetBmpSize  0/负数 = 单卷
+ * @returns {{segments:Array,fileTable:Uint8Array,fileTotalData:number,tableCipherLen:number}}
+ */
+export function precomputeSegments(files, targetBmpSize) {
+  const fileTable = buildFileTable(files);
+  const tableCipherLen = fileTable.length + 16;
+  const fileTotalData = files.reduce((s, f) => s + f.size, 0);
+  const fixed = BMP_HEADER_SIZE + tableCipherLen;
+
+  function finishSegment(seg) {
+    const C = dataCipherLen(seg.dataSize);
+    const geo = chooseGeometry(C);
+    const bfOffBits = seg.isIndex ? fixed : BMP_HEADER_SIZE;
+    // C >= 16 恒成立，像素区 4wh 写入 bfSize
+    const bfSize = bfOffBits + 4 * geo.w * geo.h;
+    return {
+      ...seg,
+      C,
+      w: geo.w,
+      h: geo.h,
+      tail: geo.tail,
+      bfOffBits,
+      bfSize,
+      tableCipherLen: seg.isIndex ? tableCipherLen : 0,
+    };
+  }
+
+  if (targetBmpSize <= 0) {
+    const seg = finishSegment({
+      segID: 0,
+      isIndex: true,
+      dataOffset: 0,
+      dataSize: fileTotalData,
+    });
+    return { segments: [seg], fileTable, fileTotalData, tableCipherLen };
+  }
+
+  const T = targetBmpSize;
+  if (fixed > T) {
+    throw new Error(
+      "文件表装不下索引卷：固定开销 " +
+        fixed +
+        " 字节已超过目标分卷 " +
+        T +
+        " 字节",
+    );
+  }
+
+  const indexDataBudget = T - fixed; // 索引卷数据段的密文预算
+  let dataInIndex = Math.min(plainForCipherBudget(indexDataBudget), fileTotalData);
+
+  const dataVolBudget = T - BMP_HEADER_SIZE; // 数据卷数据段密文预算
+  const dataVolCapacity = plainForCipherBudget(dataVolBudget);
+  const remaining = fileTotalData - dataInIndex;
+  if (remaining > 0 && dataVolCapacity <= 0) {
+    throw new Error("目标分卷太小，无法承载数据卷");
+  }
+
+  const segments = [
+    finishSegment({
+      segID: 0,
+      isIndex: true,
+      dataOffset: 0,
+      dataSize: dataInIndex,
+    }),
+  ];
+
+  let gOff = dataInIndex;
+  let segID = 1;
+  while (gOff < fileTotalData) {
+    const ds = Math.min(fileTotalData - gOff, dataVolCapacity);
+    segments.push(
+      finishSegment({
+        segID,
+        isIndex: false,
+        dataOffset: gOff,
+        dataSize: ds,
+      }),
+    );
+    gOff += ds;
+    segID++;
+  }
+
+  // 复核：每卷实际文件大小不超过 T
+  for (const s of segments) {
+    const actual = BMP_HEADER_SIZE + s.tableCipherLen + s.C;
+    if (actual > T) {
+      throw new Error(
+        "分卷 " + s.segID + " 实际大小 " + actual + " 超过目标 " + T,
+      );
+    }
+  }
+
+  return { segments, fileTable, fileTotalData, tableCipherLen };
+}
+
+// ── 编码 ────────────────────────────────────────
+
+/**
+ * 编码索引卷（segID=0）。
+ * job 至少包含：{ files, fileTable, password, chunkCap? }
+ * 编码后会把 key / batchId / material 写回 job 供数据卷复用。
+ */
+export async function encodeIndexSegment(seg, job, push, closeStream, opts) {
+  if (seg.segID !== 0) throw new Error("encodeIndexSegment 只接受索引分卷 (segID=0)");
+  const { files, fileTable, password } = job;
+  const starts = buildStarts(files);
+
+  const material = job.material || randomBytes(8);
+  const batchId = job.batchId != null ? job.batchId : randomU32();
+  const iter = VERSION_PARAMS[F2P7_VERSION].iter;
+  const key = job.key || (await deriveEncKeyGcm(password, material, iter));
+
+  // 表段密文（整段一次 GCM，nonce 序号 0xFFFFFFFF）
+  const tableCipher = await aesGcmEncrypt(fileTable, key, material, TABLE_NONCE_INDEX);
+  if (tableCipher.length !== seg.tableCipherLen) {
+    throw new Error(
+      "表段密文长度不符: " + tableCipher.length + " vs " + seg.tableCipherLen,
+    );
+  }
+
+  const header = buildBmp7Header({
+    w: seg.w,
+    h: seg.h,
+    bfSize: seg.bfSize,
+    bfOffBits: seg.bfOffBits,
+    batchId,
+    segID: 0,
+    material,
+  });
+  const sink = createBmp7Sink(header, push, job.chunkCap);
+
+  sink.write(tableCipher);
+  opts?.onProgress?.(0.05);
+
+  // 数据段：块序号从 0 起
+  await writeDataBlocks(sink, files, starts, seg, key, material, opts, 0.05, 0.95);
+
+  sink.finish();
+  closeStream?.();
+
+  // 回写共享参数（数据卷要复制 batchId、复用 key）
+  job.key = key;
+  job.batchId = batchId;
+  job.indexMaterial = material;
+  job.iter = iter;
+  opts?.onProgress?.(1);
+}
+
+/**
+ * 编码数据卷（segID>0）。
+ * job 必须已有 key / batchId（由索引卷编码产生）。
+ */
+export async function encodeDataSegment(seg, job, push, closeStream, opts) {
+  if (seg.segID === 0) throw new Error("encodeDataSegment 不接受索引分卷");
+  const { files } = job;
+  const starts = buildStarts(files);
+  if (!job.key) throw new Error("编码数据卷前必须先编码索引卷（缺 key）");
+
+  const material = randomBytes(8); // 数据卷各自独立 material，不参与 KDF
+  const batchId = job.batchId >>> 0;
+
+  const header = buildBmp7Header({
+    w: seg.w,
+    h: seg.h,
+    bfSize: seg.bfSize,
+    bfOffBits: seg.bfOffBits,
+    batchId,
+    segID: seg.segID,
+    material,
+  });
+  const sink = createBmp7Sink(header, push, job.chunkCap);
+
+  await writeDataBlocks(sink, files, starts, seg, job.key, material, opts, 0, 1);
+
+  sink.finish();
+  closeStream?.();
+  opts?.onProgress?.(1);
+}
+
+/** 逐块加密并写入一段文件数据（段内块序号从 0 起） */
+async function writeDataBlocks(sink, files, starts, seg, key, material, opts, progLo, progSpan) {
+  const total = seg.dataSize;
+  if (total <= 0) {
+    // 数据段最少一块：dataLen=0 也写一个空明文块（密文即 16 字节 tag）
+    const cipher = await aesGcmEncrypt(new Uint8Array(0), key, material, 0);
+    sink.write(cipher);
+    opts?.onProgress?.(progLo + progSpan);
+    return;
+  }
+  let off = 0;
+  let block = 0;
+  while (off < total) {
+    if (opts?.isCancelled?.()) return;
+    const take = Math.min(BLOCK_SIZE, total - off);
+    const data = await readGlobalData(files, starts, seg.dataOffset + off, take);
+    if (data.length < take) throw new Error("读取文件数据不足 @" + off);
+    const cipher = await aesGcmEncrypt(data, key, material, block);
+    sink.write(cipher);
+    off += take;
+    block++;
+    opts?.onProgress?.(progLo + progSpan * (off / total));
+  }
+}
+
+// ── 便捷：一次编码全部卷 ────────────────────────
+
+/**
+ * 把 files 编码成 F2P7 的所有分卷。
+ * @returns {Promise<{blobs:Uint8Array[], segInfo:object}>}
+ */
+export async function encodeAll(files, password, targetBmpSize, opts = {}) {
+  const segInfo = precomputeSegments(files, targetBmpSize);
+  const job = {
+    files,
+    fileTable: segInfo.fileTable,
+    password,
+    chunkCap: opts.chunkCap,
+  };
+  const blobs = [];
+  for (const seg of segInfo.segments) {
+    const chunks = [];
+    const push = (d) => chunks.push(d);
+    let closed = false;
+    const closeStream = () => {
+      closed = true;
+    };
+    if (seg.isIndex) await encodeIndexSegment(seg, job, push, closeStream, opts);
+    else await encodeDataSegment(seg, job, push, closeStream, opts);
+    if (!closed) throw new Error("编码器未调用 closeStream, segID=" + seg.segID);
+    blobs.push(concatBytes(chunks));
+  }
+  return { blobs, segInfo, job };
+}

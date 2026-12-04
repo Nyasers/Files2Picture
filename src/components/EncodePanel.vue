@@ -50,6 +50,13 @@
       <!-- 参数 + 操作按钮 -->
       <div class="controls-row">
         <div class="param-group">
+          <label>格式</label>
+          <select v-model="format" class="select">
+            <option value="f2p7">F2P7</option>
+            <option value="f2p6">F2P6</option>
+          </select>
+        </div>
+        <div class="param-group">
           <label>分卷</label>
           <select v-model="targetBmpSize" class="select">
             <option value=""></option>
@@ -118,6 +125,7 @@ const emit = defineEmits(["encode-done"]);
 
 const files = ref([]);
 const password = ref("");
+const format = ref("f2p7");
 const encoding = ref(false);
 const dragOver = ref(false);
 const bmpSizeWarn = ref("");
@@ -175,17 +183,29 @@ function onDropFile(i) {
   dragIdx.value = null;
 }
 
+// 索引分卷的最小固定开销（字节），按格式计算
+function indexFixedBytes(list) {
+  if (format.value === "f2p7") {
+    const enc = new TextEncoder();
+    const vs = (n) => { let c = 1; n = Math.floor(n); while (n >= 128) { n = Math.floor(n / 128); c++; } return c; };
+    let table = vs(list.length);
+    for (const f of list) {
+      const nl = enc.encode(f.name).length;
+      table += 1 + vs(f.size) + vs(nl) + nl; // flags + size + pathLen + path
+    }
+    return 54 + (table + 16); // bfOffBits 最小固定开销（含表段 16B tag）
+  }
+  const nameLen = list.reduce((s, f) => s + new TextEncoder().encode(f.name).length, 0);
+  return 54 + 8 + 36 + 32 + list.length * (2 + 8) + nameLen; // F2P6 索引固定开销
+}
+
 // 分卷校验
-watch([files, targetBmpSize], () => {
+watch([files, targetBmpSize, format], () => {
   const mb = parseInt(targetBmpSize.value) || 0;
   if (mb <= 0 || !files.value.length) { bmpSizeWarn.value = ""; return; }
-  const nameLen = files.value.reduce((s, f) => s + new TextEncoder().encode(f.name).length, 0);
-  const fileListSize = files.value.length * (2 + 8) + nameLen;
-  const minEnc = 32 + fileListSize;
-  const avail = mb * 1048576 - 54 - 8 - 36;
-  if (avail < minEnc) {
-    const need = Math.ceil((minEnc + 54 + 8 + 36) / 1048576);
-    bmpSizeWarn.value = "分卷太小，至少 " + need + " MB";
+  const fixed = indexFixedBytes(files.value);
+  if (fixed > mb * 1048576) {
+    bmpSizeWarn.value = "分卷太小，至少 " + Math.ceil(fixed / 1048576) + " MB";
   } else {
     bmpSizeWarn.value = "";
   }
@@ -203,13 +223,9 @@ async function submitEncode() {
   const bmpSize = (parseInt(targetBmpSize.value) || 0) * 1048576;
 
   if (bmpSize > 0) {
-    const nameLen = selFiles.reduce((s, f) => s + new TextEncoder().encode(f.name).length, 0);
-    const fileListSize = selFiles.length * (2 + 8) + nameLen;
-    const minEnc = 32 + fileListSize;
-    const avail = bmpSize - 54 - 8 - 36;
-    if (avail < minEnc) {
-      const need = Math.ceil((minEnc + 54 + 8 + 36) / 1048576);
-      toast("文件列表装不下索引分卷，至少需要 " + need + " MB");
+    const fixed = indexFixedBytes(selFiles);
+    if (fixed > bmpSize) {
+      toast("文件列表装不下索引分卷，至少需要 " + Math.ceil(fixed / 1048576) + " MB");
       encoding.value = false;
       return;
     }
@@ -218,6 +234,7 @@ async function submitEncode() {
   sendToSW({
     type: "encode", files: selFiles.map((f) => f.file),
     password: pwd, targetBmpSize: bmpSize, chunkSize: cs, jobId,
+    format: format.value,
   });
 
   const ready = await new Promise((resolve) => {
