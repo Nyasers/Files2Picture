@@ -222,7 +222,6 @@ async function submitEncode() {
   sendToSW({
     type: "encode", files: selFiles.map((f) => f.file),
     password: pwd, targetBmpSize: bmpSize, chunkSize: cs, jobId,
-    format: "f2p7",
   });
 
   const ready = await new Promise((resolve) => {

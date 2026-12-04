@@ -13,7 +13,7 @@ import {
   precomputeSegments as precomputeSegments7,
   encodeIndexSegment as encodeIndexSegment7,
   encodeDataSegment as encodeDataSegment7,
-} from "./lib/coders/f2p7-encode.js";
+} from "./lib/f2p-encode.js";
 import {
   decodeHeader as decodeHeader7,
   extractFileDataRange as extractFileDataRange7,
@@ -280,7 +280,7 @@ self.addEventListener("activate", (event) => {
 const jobs = new Map();
 const pendingDecodeStreams = new Map(); // jobId -> { bmpFile, key, offset, size, counter(16B), bits, name }
 const pendingDecodeGroups = new Map(); // groupId -> { files: [{offset,size,counter,bits,name}], key, chunkSize }
-const pendingEncodeGroups = new Map(); // id -> { jobId, format, segCount, segments, pending, encodingStarted, prefixSum }
+const pendingEncodeGroups = new Map(); // id -> { jobId, segCount, segments, pending, encodingStarted, prefixSum }
 const pendingF2P6DecodeGroups = new Map(); // id -> { key, entries, blobs: [bmpMeta], segments }
 const pendingF2P7DecodeGroups = new Map(); // id -> { entries, key, indexInfo, dataSegments }
 const fileRoutes = new Map(); // hash -> { id, idx, kind }
@@ -880,7 +880,6 @@ async function runEncode7(event, msg) {
 
     const job = {
       kind: "encode",
-      format: "f2p7",
       files,
       fileTable: segInfo.fileTable,
       password,
@@ -915,7 +914,6 @@ async function runEncode7(event, msg) {
 
     pendingEncodeGroups.set(jobId, {
       jobId,
-      format: "f2p7",
       segCount: segs.length,
       segments: segs,
       pending: new Array(segs.length).fill(null),
