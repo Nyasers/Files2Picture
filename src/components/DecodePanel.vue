@@ -116,11 +116,16 @@
 
 <script setup>
 import { ref, reactive, computed, watch, nextTick } from "vue";
-import { fmt } from "../lib/f2p-core.js";
+import { fmt, deriveEncKeyGcm } from "../lib/f2p-core.js";
 import {
   quickDetect, decodeContainer, readF2P6Header,
   decodeIndexSegment, verifyDataSegment, extractFileData
 } from "../lib/f2p-decode.js";
+import {
+  decodeHeader as decodeHeader7,
+  decodeIndexSegment as decodeIndexSegment7
+} from "../lib/coders/f2p7-decode.js";
+import { VERSION_PARAMS } from "../lib/coders/f2p7-const.js";
 import {
   sendToSW, waitForSw, triggerDownload, toast
 } from "../lib/sw-client.js";
@@ -240,6 +245,32 @@ async function submitDecode() {
   const pwd = password.value;
 
   try {
+    // F2P7：先按 54 字节头识别（bfType=BM 且 bfReserved1=0x0721）
+    const f2p7 = await detectF2P7Index();
+    if (f2p7) {
+      const key = await deriveEncKeyGcm(
+        pwd,
+        f2p7.material,
+        VERSION_PARAMS[f2p7.version].iter,
+        true,
+      );
+      const keyRaw = Array.from(
+        new Uint8Array(await crypto.subtle.exportKey("raw", key)),
+      );
+      const indexInfo = await decodeIndexSegment7(f2p7.blob, pwd);
+      decodeResult.value = {
+        type: "f2p7",
+        entries: indexInfo.entries,
+        indexInfo,
+        keyRaw,
+        indexBlob: f2p7.blob,
+        dataSegments: f2p7.dataSegments,
+      };
+      initSelected();
+      toast("F2P7 解码完成，共 " + indexInfo.entries.length + " 个文件");
+      return;
+    }
+
     // F2P6 多分卷
     if (images.value.some((e) => e.detected?.includes("F2P6"))) {
       const blobs = images.value.map((e) => e.blob);
@@ -320,7 +351,10 @@ async function downloadFile(idx) {
   if (!decodeResult.value) return;
   const ent = decodeResult.value.entries[idx];
   try {
-    if (decodeResult.value.type === "f2p6") {
+    if (decodeResult.value.type === "f2p7") {
+      const gid = await prepareF2P7Decode();
+      triggerDownload("/files?id=" + gid + "&idx=" + idx);
+    } else if (decodeResult.value.type === "f2p6") {
       const gid = await prepareF2P6Decode();
       triggerDownload("/files?id=" + gid + "&idx=" + idx);
     } else {
@@ -353,7 +387,12 @@ async function batchDownload() {
   if (!indices.length) { toast("请选择文件"); return; }
 
   try {
-    if (decodeResult.value.type === "f2p6") {
+    if (decodeResult.value.type === "f2p7") {
+      const gid = await prepareF2P7Decode();
+      for (const idx of indices) {
+        triggerDownload("/files?id=" + gid + "&idx=" + idx);
+      }
+    } else if (decodeResult.value.type === "f2p6") {
       const gid = await prepareF2P6Decode();
       for (const idx of indices) {
         triggerDownload("/files?id=" + gid + "&idx=" + idx);
@@ -380,6 +419,56 @@ async function batchDownload() {
   } catch (e) {
     toast("批量下载失败: " + (e.message || ""));
   }
+}
+
+// F2P7：用 54 字节头识别索引卷，并收集同批数据卷
+async function detectF2P7Index() {
+  let indexBlob = null;
+  let indexHeader = null;
+  const dataSegments = [];
+  for (const e of images.value) {
+    let h;
+    try {
+      h = await decodeHeader7(e.blob);
+    } catch {
+      continue; // 非 F2P7 BMP，跳过
+    }
+    if (h.segID === 0) {
+      indexBlob = e.blob;
+      indexHeader = h;
+    } else {
+      dataSegments.push({ segID: h.segID, blob: e.blob });
+    }
+  }
+  if (!indexBlob) return null;
+  return {
+    blob: indexBlob,
+    material: indexHeader.material,
+    version: indexHeader.version,
+    dataSegments,
+  };
+}
+
+// F2P7：把索引卷与数据卷交给 SW，返回下载分组 id
+async function prepareF2P7Decode() {
+  await waitForSw();
+  const gid = Date.now() + "";
+  sendToSW({
+    type: "f2p7-decode-group",
+    id: gid,
+    entries: decodeResult.value.entries.map((e) => ({
+      name: e.name,
+      size: e.size,
+      globalOffset: e.globalOffset,
+    })),
+    keyRaw: Array.from(decodeResult.value.keyRaw),
+    indexBlob: decodeResult.value.indexBlob,
+    dataSegments: decodeResult.value.dataSegments.map((s) => ({
+      segID: s.segID,
+      blob: s.blob,
+    })),
+  });
+  return gid;
 }
 
 async function prepareF2P6Decode() {

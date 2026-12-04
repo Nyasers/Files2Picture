@@ -13,6 +13,7 @@ export {
   encodeDataSegment,
   readFileDataRange,
   buildFileEntriesFromFiles,
+  buildFileIndex,
   payloadForTarget,
   INDEX_HEADER_SIZE,
   DATA_HEADER_SIZE,
