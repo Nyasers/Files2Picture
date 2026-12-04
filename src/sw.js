@@ -898,7 +898,9 @@ function pickEncodeChunkKB() {
  */
 async function runEncode(event, msg) {
   const { files, password, targetBmpSize, chunkSize, jobId } = msg;
-  const format = msg.format === "f2p7" ? "f2p7" : "f2p6";
+  // 编码统一出 F2P7。F2P6 编码实现保留在下方，仅旧客户端显式请求时可达，
+  // UI 已不提供入口。
+  const format = msg.format === "f2p6" ? "f2p6" : "f2p7";
   if (!files || !files.length) {
     if (event.source)
       event.source.postMessage({
