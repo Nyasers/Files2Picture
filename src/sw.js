@@ -4,20 +4,10 @@
 "use strict";
 
 import {
-  deriveEncKey,
-  aesEncrypt,
   aesDecrypt,
-  buildBMPStream,
   readBmpHeader,
   readPayload,
 } from "./lib/f2p-core.js";
-import {
-  precomputeSegments,
-  encodeIndexSegment,
-  encodeDataSegment,
-  buildFileEntriesFromFiles,
-  buildFileIndex,
-} from "./lib/f2p-encode.js";
 import { extractFileDataRange } from "./lib/coders/f2p6-decode.js";
 import {
   precomputeSegments as precomputeSegments7,
@@ -894,13 +884,11 @@ function pickEncodeChunkKB() {
 }
 
 /**
- * 处理 F2P6 编码请求
+ * 编码入口 — 只处理 F2P7
+ * F2P6 编码编排已归档：模块在 coders/f2p6-encode.js，入口不再接入。
  */
 async function runEncode(event, msg) {
-  const { files, password, targetBmpSize, chunkSize, jobId } = msg;
-  // 编码统一出 F2P7。F2P6 编码实现保留在下方，仅旧客户端显式请求时可达，
-  // UI 已不提供入口。
-  const format = msg.format === "f2p6" ? "f2p6" : "f2p7";
+  const { files, jobId } = msg;
   if (!files || !files.length) {
     if (event.source)
       event.source.postMessage({
@@ -910,101 +898,7 @@ async function runEncode(event, msg) {
       });
     return;
   }
-
-  if (format === "f2p7") return runEncode7(event, msg);
-
-  try {
-    const specs = files.map((f) => ({ name: f.name, size: f.size }));
-    const segInfo = precomputeSegments(specs, targetBmpSize);
-
-    const startedAt = Date.now();
-    const segSalt = crypto.getRandomValues(new Uint8Array(16));
-    const iter = 10000;
-    const encKey = await deriveEncKey(password, segSalt, iter);
-    const indexSalt = crypto.getRandomValues(new Uint8Array(16));
-
-    // 预计算 encMagic 和 fileEntries，供 encodeIndexSegment 复用
-    const emFull = await aesEncrypt(
-      new Uint8Array([0x46, 0x32, 0x50, 0x36]),
-      encKey,
-      segSalt,
-      0,
-      128,
-    );
-
-    jobs.set(jobId, {
-      kind: "encode",
-      files,
-      password,
-      targetBmpSize,
-      // 编码器内部的块粒度，单位字节。用户设了 ≥1MB 就尊重，但不超设备上限；
-      // 设得更小时忽略——那个量级下读文件的固定开销会主导，反而更慢。
-      chunkSize:
-        (chunkSize >= 1024 ? Math.min(chunkSize, pickEncodeChunkKB()) : pickEncodeChunkKB()) * 1024,
-      segInfo,
-      encKey,
-      segSalt,
-      iter,
-      indexSalt,
-      encMagic: emFull.subarray(0, 4),
-      fileEntries: buildFileEntriesFromFiles(files, segInfo.nameBufs),
-      fileIndex: buildFileIndex(files),
-      status: "running",
-      progress: 0,
-      cancelled: false,
-      currentFile: "",
-      fileNames: files.map((f) => f.name),
-      totalFiles: files.length,
-      label: files.length + " 个文件编码",
-      startedAt,
-    });
-
-    postToClients({
-      type: "job-new",
-      jobId,
-      kind: "encode",
-      status: "running",
-      progress: 0,
-      totalFiles: files.length,
-      label: files.length + " 个文件编码",
-    });
-
-    // 注册编码分组（供 /files?id=X&idx=Y 查找）
-    const prefixSum = [0];
-    for (let i = 1; i < segInfo.segCount; i++)
-      prefixSum[i] = prefixSum[i - 1] + segInfo.segments[i - 1].dataSize;
-
-    pendingEncodeGroups.set(jobId, {
-      jobId,
-      segCount: segInfo.segCount,
-      segments: segInfo.segments,
-      pending: new Array(segInfo.segCount).fill(null),
-      encodingStarted: false,
-      prefixSum,
-    });
-
-    if (event.source)
-      event.source.postMessage({
-        type: "encode-ready",
-        jobId,
-        segCount: segInfo.segCount,
-        segments: segInfo.segments.map((s) => ({
-          segID: s.segID,
-          type: s.type,
-          dataSize: s.dataSize,
-          payloadSize: s.payloadSize,
-        })),
-        totalSize: segInfo.fileTotalData,
-      });
-  } catch (e) {
-    console.error("编码准备失败", e);
-    if (event.source)
-      event.source.postMessage({
-        type: "encode-error",
-        jobId,
-        error: e.message,
-      });
-  }
+  return runEncode7(event, msg);
 }
 
 /**
@@ -1245,16 +1139,10 @@ async function encodeSegmentsSequentially(id) {
           }
 
           const encOpts = { onProgress: reportProgress, isCancelled };
-          if (group.format === "f2p7") {
-            if (segInfo.isIndex)
-              await encodeIndexSegment7(segInfo, job, push, closeStream, encOpts);
-            else
-              await encodeDataSegment7(segInfo, job, push, closeStream, encOpts);
-          } else if (segInfo.segID === 0) {
-            await encodeIndexSegment(segInfo, job, push, closeStream, encOpts);
-          } else {
-            await encodeDataSegment(segInfo, job, push, closeStream, encOpts);
-          }
+          if (segInfo.isIndex)
+            await encodeIndexSegment7(segInfo, job, push, closeStream, encOpts);
+          else
+            await encodeDataSegment7(segInfo, job, push, closeStream, encOpts);
 
           // 编码函数可能因取消提前返回（不抛异常），检测后错误终止流
           if (isCancelled()) {
