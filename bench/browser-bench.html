@@ -61,7 +61,7 @@ function render() {
 
 async function collect(fn) {
   const parts = [];
-  await fn((c) => parts.push(c));
+  await fn((c) => parts.push(c), () => {});
   return { blob: new Blob(parts), chunks: parts.length };
 }
 
@@ -89,38 +89,28 @@ const data6 = await D6.extractFileData(i6, [], 0);
 row("F2P6 解码", performance.now() - t + head6, `头 ${head6.toFixed(0)}ms`);
 
 // ── F2P7 ──
-let o7last = null, i7last = null;
-for (const chunkKB of [64, 1024, 4096]) {
-  const segInfo7 = F7.precomputeSegments7(specs, 0);
-  const job7 = {
-    files,
-    ...(await F7.prepareEncodeParams7(specs, "pw", segInfo7)),
-    chunkSize: chunkKB * 1024,
-  };
-  job7.fileIndex = F7.buildFileIndex(files);
+{
+  const segInfo7 = F7.precomputeSegments(specs, 0);
+  const job7 = { files, fileTable: segInfo7.fileTable, password: "pw" };
 
   t = performance.now();
-  const o7 = await collect((push) => F7.encodeIndexSegment7(segInfo7.segments[0], job7, push, {}));
-  row(`F2P7 编码 chunk=${chunkKB}KB`, performance.now() - t, `chunks=${o7.chunks}`);
-  o7last = o7;
+  const o7 = await collect((push, close) =>
+    F7.encodeIndexSegment(segInfo7.segments[0], job7, push, close, {}),
+  );
+  row("F2P7 编码", performance.now() - t, `chunks=${o7.chunks}`);
 
   t = performance.now();
-  const i7 = await D7.decodeIndexSegment7(o7.blob, "pw", 65536);
+  const i7 = await D7.decodeIndexSegment(o7.blob, "pw");
   const head7 = performance.now() - t;
   t = performance.now();
-  const data7 = await D7.extractFileData7(i7, [], 0, 65536);
-  row(`F2P7 解码 64KB块 chunk=${chunkKB}KB`, performance.now() - t + head7);
+  const data7 = await D7.extractFileData(i7, [], 0);
+  row("F2P7 解码", performance.now() - t + head7, `头 ${head7.toFixed(0)}ms`);
 
-  t = performance.now();
-  const data7b = await D7.extractFileData7(i7, [], 0, 4 * 1048576);
-  row(`F2P7 解码 4MB块 chunk=${chunkKB}KB`, performance.now() - t + head7);
-  i7last = i7;
-
-  let bad = data7.length !== bytes || data7b.length !== bytes;
+  let bad = data7.length !== bytes;
   for (let k = 0; !bad && k < bytes; k += 65536) {
-    if (data7[k] !== raw[k] || data7b[k] !== raw[k] || data6[k] !== raw[k]) bad = true;
+    if (data7[k] !== raw[k] || data6[k] !== raw[k]) bad = true;
   }
-  log(`chunk=${chunkKB}KB 校验: ` + (bad ? "FAIL" : "OK"));
+  log("F2P7 校验: " + (bad ? "FAIL" : "OK"));
 }
 
 // ── 分项天花板 ──

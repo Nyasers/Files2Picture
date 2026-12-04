@@ -257,10 +257,10 @@ off  size  field             内容
 ## 6. 兼容与迁移
 
 - 解码端按 magic 分派，`F2P6` 走现有路径，`F2P7` 走新路径。旧文件不弃。
-- 编码端默认 F2P7，设置里保留 F2P6 输出。
+- 编码端只出 F2P7，不提供格式选项；F2P6 编码器归档在 `coders/`，不接入入口。
 - 旧解码端读 F2P7 必须明确失败（magic 不符），不能解出垃圾。
 - 测试沿用 `tests/i1–i11` 骨架，新增：变长整数边界（0 / 127 / 128 / 2³² / 2⁵³）、未知 flags 位必须报错、单段路径校验用例集、表压缩往返、缺卷增量报告、空密码往返、用非空密码解空密码产物必须报密码错误、`bfOffBits` 越界与元数据不落在边界必须报错。
-- `bench/browser-bench.html` 与 `scripts/mk-sample7.mjs` 现有对 `f2p7-encode.js` 的引用指向已删除文件，实现时一并修掉。
+- `bench/browser-bench.html` 与 `scripts/mk-sample7.mjs` 已按真实导出名（`precomputeSegments` / `encodeIndexSegment` / `decodeIndexSegment` / `extractFileData`）对齐。
 
 ---
 

@@ -36,8 +36,8 @@ node --test tests/
 `globalThis.crypto.getRandomValues` 换成 mulberry32 实现，`crypto.subtle` 保持真实。
 所有随机性都来自 seed，断言消息内嵌 seed 与全部参数。
 
-**harness 镜像生产调用链**：`encodeFiles` 复刻 `src/sw.js:runEncode` 的
-派生/分卷/加密顺序；`decodeAll` 复刻 `src/components/DecodePanel.vue:submitDecode`
+**harness 镜像生产调用链**：`encodeFiles` 复刻 F2P6 时代的 `src/sw.js:runEncode`
+（该入口已归档，现行编码只走 F2P7）的派生/分卷/加密顺序；`decodeAll` 复刻 `src/components/DecodePanel.vue:submitDecode`
 的索引卷识别/数据卷校验/文件提取顺序。测的是真实路径，不是简化版。
 
 **已知缺陷钉桩**：`knownBug(id, invariantHolds, detail)` 在默认模式下断言

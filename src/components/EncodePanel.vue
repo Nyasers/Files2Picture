@@ -50,13 +50,6 @@
       <!-- 参数 + 操作按钮 -->
       <div class="controls-row">
         <div class="param-group">
-          <label>格式</label>
-          <select v-model="format" class="select">
-            <option value="f2p7">F2P7</option>
-            <option value="f2p6">F2P6</option>
-          </select>
-        </div>
-        <div class="param-group">
           <label>分卷</label>
           <select v-model="targetBmpSize" class="select">
             <option value=""></option>
@@ -125,7 +118,6 @@ const emit = defineEmits(["encode-done"]);
 
 const files = ref([]);
 const password = ref("");
-const format = ref("f2p7");
 const encoding = ref(false);
 const dragOver = ref(false);
 const bmpSizeWarn = ref("");
@@ -183,24 +175,20 @@ function onDropFile(i) {
   dragIdx.value = null;
 }
 
-// 索引分卷的最小固定开销（字节），按格式计算
+// 索引分卷的最小固定开销（字节）
 function indexFixedBytes(list) {
-  if (format.value === "f2p7") {
-    const enc = new TextEncoder();
-    const vs = (n) => { let c = 1; n = Math.floor(n); while (n >= 128) { n = Math.floor(n / 128); c++; } return c; };
-    let table = vs(list.length);
-    for (const f of list) {
-      const nl = enc.encode(f.name).length;
-      table += 1 + vs(f.size) + vs(nl) + nl; // flags + size + pathLen + path
-    }
-    return 54 + (table + 16); // bfOffBits 最小固定开销（含表段 16B tag）
+  const enc = new TextEncoder();
+  const vs = (n) => { let c = 1; n = Math.floor(n); while (n >= 128) { n = Math.floor(n / 128); c++; } return c; };
+  let table = vs(list.length);
+  for (const f of list) {
+    const nl = enc.encode(f.name).length;
+    table += 1 + vs(f.size) + vs(nl) + nl; // flags + size + pathLen + path
   }
-  const nameLen = list.reduce((s, f) => s + new TextEncoder().encode(f.name).length, 0);
-  return 54 + 8 + 36 + 32 + list.length * (2 + 8) + nameLen; // F2P6 索引固定开销
+  return 54 + (table + 16); // bfOffBits 最小固定开销（含表段 16B tag）
 }
 
 // 分卷校验
-watch([files, targetBmpSize, format], () => {
+watch([files, targetBmpSize], () => {
   const mb = parseInt(targetBmpSize.value) || 0;
   if (mb <= 0 || !files.value.length) { bmpSizeWarn.value = ""; return; }
   const fixed = indexFixedBytes(files.value);
@@ -234,7 +222,6 @@ async function submitEncode() {
   sendToSW({
     type: "encode", files: selFiles.map((f) => f.file),
     password: pwd, targetBmpSize: bmpSize, chunkSize: cs, jobId,
-    format: format.value,
   });
 
   const ready = await new Promise((resolve) => {

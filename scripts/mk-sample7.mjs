@@ -1,12 +1,7 @@
-// 生成一个 F2P7 单分卷 BMP 样本，供解码面板验证
+// 生成一个 F2P7 分卷 BMP 样本，供解码面板验证
 // 用法: node scripts/mk-sample7.mjs <out.bmp> [mb]
 import { writeFile } from "node:fs/promises";
-import {
-  precomputeSegments7,
-  prepareEncodeParams7,
-  encodeIndexSegment7,
-  buildFileIndex,
-} from "../src/lib/coders/f2p7-encode.js";
+import { encodeAll } from "../src/lib/coders/f2p7-encode.js";
 
 const out = process.argv[2] || "sample7.bmp";
 const MB = Number(process.argv[3] || 1);
@@ -21,18 +16,10 @@ for (let i = 0; i < size; i++) {
 const blob = new Blob([buf]);
 Object.defineProperty(blob, "name", { value: "sample-payload.bin" });
 
-const files = [blob];
-const specs = [{ name: "sample-payload.bin", size }];
-const segInfo = precomputeSegments7(specs, 0);
-const job = {
-  files,
-  ...(await prepareEncodeParams7(specs, "pw", segInfo)),
-  chunkSize: 4 * 1048576,
-};
-job.fileIndex = buildFileIndex(files);
+const { blobs, segInfo } = await encodeAll([blob], "", 0);
+await writeFile(out, blobs[0]);
 
-const parts = [];
-await encodeIndexSegment7(segInfo.segments[0], job, (c) => parts.push(c), {});
-const bmp = new Blob(parts);
-await writeFile(out, new Uint8Array(await bmp.arrayBuffer()));
-console.log(`${out}: ${bmp.size} bytes, payload ${size}, w=h=${Math.floor(Math.sqrt(Math.floor(segInfo.segments[0].payloadSize / 4)))}`);
+const seg = segInfo.segments[0];
+console.log(
+  `${out}: ${blobs[0].length} bytes, payload ${size}, segCount ${segInfo.segments.length}, C ${seg.C}, bfOffBits ${seg.bfOffBits}`,
+);
