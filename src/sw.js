@@ -16,7 +16,6 @@ import {
   encodeIndexSegment,
   encodeDataSegment,
   buildFileEntriesFromFiles,
-  buildFileIndex,
 } from "./lib/f2p-encode.js";
 import { extractFileDataRange } from "./lib/coders/f2p6-decode.js";
 
@@ -843,27 +842,48 @@ async function serveGroupStream(id, idx, filename) {
   return new Response(stream, { headers });
 }
 
+// ── F2P6 解码准备 ──
+
+function handleF2P6DecodePrepare(event, msg) {
+  const {
+    id,
+    entries,
+    keyRaw,
+    indexBlob,
+    indexSegSalt,
+    dataInIndex,
+    indexDataPayloadOffset,
+    dataSegments,
+    chunkSize,
+  } = msg;
+  if (!id || !entries || !keyRaw || !indexBlob || !dataSegments) {
+    if (event.source)
+      event.source.postMessage({
+        type: "f2p6-decode-error",
+        id,
+        error: "参数不足",
+      });
+    return;
+  }
+
+  pendingF2P6DecodeGroups.set(id, {
+    entries,
+    keyRaw: new Uint8Array(keyRaw),
+    indexBlob,
+    indexSegSalt: new Uint8Array(indexSegSalt),
+    dataInIndex,
+    indexDataPayloadOffset,
+    dataSegments,
+    chunkSize,
+    dispatched: 0,
+  });
+
+  if (event.source) event.source.postMessage({ type: "f2p6-decode-ready", id });
+}
 
 // ═══════════════════════════════════════════════
 // F2P6 编码处理
 // ═══════════════════════════════════════════════
-
-/**
- * 编码块大小（KB）。
- *
- * 块越大读文件次数越少，但内存峰值越高：一个块同时在飞的有 sink 输出缓冲、
- * 加密输入、WebCrypto 内部拷贝、读缓冲，大约 4 倍块大小。低端机和 Safari
- * 内存紧张时宁可慢也不能爆。默认取 2 MB，只在明确富余时升到 4 MB。
- */
-function pickEncodeChunkKB() {
-  const mem = navigator.deviceMemory;
-  const cores = navigator.hardwareConcurrency || 2;
-  // 拿不到内存信息（Safari 等）：按核数估，宁小勿大
-  if (typeof mem !== "number") return cores >= 8 ? 2048 : 1024;
-  if (mem < 4) return 1024;
-  if (mem >= 16 && cores >= 8) return 4096;
-  return 2048;
-}
 
 /**
  * 处理 F2P6 编码请求
@@ -881,10 +901,11 @@ async function runEncode(event, msg) {
   }
 
   try {
-    const specs = files.map((f) => ({ name: f.name, size: f.size }));
-    const segInfo = precomputeSegments(specs, targetBmpSize);
+    const segInfo = precomputeSegments(
+      files.map((f) => ({ name: f.name, size: f.size })),
+      targetBmpSize,
+    );
 
-    const startedAt = Date.now();
     const segSalt = crypto.getRandomValues(new Uint8Array(16));
     const iter = 10000;
     const encKey = await deriveEncKey(password, segSalt, iter);
@@ -898,24 +919,20 @@ async function runEncode(event, msg) {
       0,
       128,
     );
+    const encMagic = emFull.subarray(0, 4);
+    const fileEntries = buildFileEntriesFromFiles(files, segInfo.nameBufs);
 
     jobs.set(jobId, {
       kind: "encode",
       files,
       password,
       targetBmpSize,
-      // 编码器内部的块粒度，单位字节。用户设了 ≥1MB 就尊重，但不超设备上限；
-      // 设得更小时忽略——那个量级下读文件的固定开销会主导，反而更慢。
-      chunkSize:
-        (chunkSize >= 1024 ? Math.min(chunkSize, pickEncodeChunkKB()) : pickEncodeChunkKB()) * 1024,
+      chunkSize,
       segInfo,
       encKey,
       segSalt,
       iter,
       indexSalt,
-      encMagic: emFull.subarray(0, 4),
-      fileEntries: buildFileEntriesFromFiles(files, segInfo.nameBufs),
-      fileIndex: buildFileIndex(files),
       status: "running",
       progress: 0,
       cancelled: false,
@@ -923,7 +940,8 @@ async function runEncode(event, msg) {
       fileNames: files.map((f) => f.name),
       totalFiles: files.length,
       label: files.length + " 个文件编码",
-      startedAt,
+      encMagic,
+      fileEntries,
     });
 
     postToClients({
@@ -1164,13 +1182,7 @@ async function encodeSegmentsSequentially(id) {
   if (!job.cancelled) {
     job.status = "done";
     job.progress = 100;
-    job.elapsed = job.startedAt ? Date.now() - job.startedAt : null;
-    postToClients({
-      type: "job-done",
-      jobId: id,
-      kind: "encode",
-      elapsed: job.elapsed,
-    });
+    postToClients({ type: "job-done", jobId: id, kind: "encode" });
   } else {
     job.status = "cancelled";
   }
