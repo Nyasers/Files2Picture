@@ -21,14 +21,66 @@ export const BMP_HEADER_SIZE = 54;
 /** 文件表条目数上限，编解码共用（防畸形表把解析拖死） */
 export const MAX_FILE_COUNT = 1_000_000;
 
+/** 表解压后的明文上限（防压缩炸弹） */
+export const MAX_TABLE_PLAIN = 512 * 1024 * 1024;
+
+/** deflate-raw 压缩（RFC 1951，无 zlib 头） */
+export async function deflateRaw(bytes) {
+  const cs = new CompressionStream("deflate-raw");
+  const writer = cs.writable.getWriter();
+  writer.write(bytes);
+  writer.close();
+  return new Uint8Array(await new Response(cs.readable).arrayBuffer());
+}
+
+/** deflate-raw 解压；输出超过 maxBytes 立即中止 */
+export async function inflateRaw(bytes, maxBytes) {
+  const ds = new DecompressionStream("deflate-raw");
+  const writer = ds.writable.getWriter();
+  writer.write(bytes);
+  writer.close();
+  const reader = ds.readable.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error("E_TABLE: 解压后的表超过上限 " + maxBytes + " 字节");
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+  return out;
+}
+
 /**
- * 版本 → 固定参数。iter、块大小与条目布局由版本号唯一确定，不存文件。
- *   0x0000：条目首字段有 1 字节 flags（恒 0），iter 853793，块 512 KiB
- *   0x0001：条目不再带 flags，其余同 0x0000
+ * 版本 → 固定参数。iter、块大小、条目布局与表是否压缩都由版本号唯一确定，不存文件。
+ *   0x0000：条目 [flags][size][pathLen][path]，表不压缩
+ *   0x0001：条目 [size][path][0x00]（NUL 终止），表 deflate-raw 压缩
  */
 export const VERSION_PARAMS = {
-  0x0000: { iter: 853793, blockSize: 524288, entryFlags: true },
-  0x0001: { iter: 853793, blockSize: 524288, entryFlags: false },
+  0x0000: {
+    iter: 853793,
+    blockSize: 524288,
+    entryFlags: true,
+    pathLen: true,
+    tableCompressed: false,
+  },
+  0x0001: {
+    iter: 853793,
+    blockSize: 524288,
+    entryFlags: false,
+    pathLen: false,
+    tableCompressed: true,
+  },
 };
 
 /**

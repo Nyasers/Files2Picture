@@ -90,7 +90,7 @@ row("F2P6 解码", performance.now() - t + head6, `头 ${head6.toFixed(0)}ms`);
 
 // ── F2P7 ──
 {
-  const segInfo7 = F7.precomputeSegments(specs, 0);
+  const segInfo7 = await F7.precomputeSegments(specs, 0);
   const job7 = { files, fileTable: segInfo7.fileTable, password: "pw" };
 
   t = performance.now();

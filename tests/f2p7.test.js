@@ -224,9 +224,9 @@ test("多个索引卷：decodeAll 报错", async () => {
   );
 });
 
-test("文件数超过上限：编码端直接拒绝", () => {
+test("文件数超过上限：编码端直接拒绝", async () => {
   const fake = new Array(1_000_001).fill({ name: "x", size: 0 });
-  assert.throws(() => precomputeSegments(fake, 0), /超过上限/);
+  await assert.rejects(() => precomputeSegments(fake, 0), /超过上限/);
 });
 
 // ── 4. C < 1024 的小卷 ──────────────────────────
@@ -407,12 +407,26 @@ test("0 字节文件 + 非空文件混合", async () => {
   assert.equal(d.files[2].data.length, 0);
 });
 
-test("当前版本 0x0001：条目不再带 flags 空字节", async () => {
-  const r = await encodeAll([mkFile("a.bin", rnd(10, 1))], "pw", 0);
+test("当前版本 0x0001：表压缩 + 路径 NUL 终止，可往返", async () => {
+  const data = rnd(3000, 17);
+  const r = await encodeAll([mkFile("a.bin", data)], "pw", 0);
   const h = await decodeHeader(r.blobs[0]);
   assert.equal(h.version, 0x0001);
-  // 表 = fileCount(1) + size(1) + pathLen(1) + "a.bin"(5) = 8，密文 +16 = 24
-  assert.equal(h.tableCipherLen, 24, "v1 每条不应再占 flags 字节");
+  const d = await decodeAll(r.blobs, "pw");
+  assert.equal(d.files[0].name, "a.bin");
+  assert.ok(eqBytes(d.files[0].data, data));
+});
+
+test("v1 表压缩：1000 条目的表密文明显小于 v0", async () => {
+  const specs = [];
+  for (let i = 0; i < 1000; i++)
+    specs.push({ name: "file-" + String(i).padStart(5, "0") + ".dat", size: 1000 });
+  const v1 = await precomputeSegments(specs, 0);
+  const v0 = await precomputeSegments(specs, 0, 0);
+  assert.ok(
+    v1.tableCipherLen * 2 < v0.tableCipherLen,
+    "v1 表 " + v1.tableCipherLen + " 应小于 v0 " + v0.tableCipherLen + " 的一半",
+  );
 });
 
 test("v0 旧产物仍可解（条目带 flags）", async () => {
