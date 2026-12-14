@@ -285,6 +285,34 @@ test("bfSize = bfOffBits + 4wh，像素区为正方形，实际 − bfSize = 尾
   }
 });
 
+test("decodeHeader 只认文件头：后缀与内容不符也按内容判", async () => {
+  // 非 BMP 内容（PNG 魔数）+ 名字叫 .bmp：靠头拒绝
+  const png = new Uint8Array(64);
+  png.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  await assert.rejects(
+    () => decodeHeader(new File([png], "fake.bmp")),
+    /E_BMP/,
+    "非 BMP 内容不应因为叫 .bmp 就被放过",
+  );
+
+  // 合法 BMP 头但 bfReserved1 不是 0x0721
+  const r = await encodeAll([mkFile("x.bin", rnd(2000, 6))], "pw", 0);
+  const plain = new Uint8Array(r.blobs[0]);
+  plain[6] = 0;
+  plain[7] = 0;
+  await assert.rejects(
+    () => decodeHeader(plain),
+    /E_BMP/,
+    "没有 0x0721 的 BMP 不是 F2P7",
+  );
+
+  // 换成非 .bmp 后缀的真产物：依然能解
+  const renamed = new File([r.blobs[0]], "renamed.png");
+  const d = await decodeAll([renamed], "pw");
+  assert.equal(d.files.length, 1);
+  assert.equal(d.files[0].name, "x.bin");
+});
+
 // ── 9. 0 字节文件 ───────────────────────────────
 
 test("0 字节文件往返", async () => {

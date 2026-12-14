@@ -129,7 +129,7 @@ src/
 ├── components/
 │   ├── TopBar.vue     ← 顶部标签栏 + ChunkSize 选择器
 │   ├── EncodePanel.vue← 编码面板：文件拖放、密码、分卷大小、提交
-│   ├── DecodePanel.vue← 解码面板：BMP 选择、密码、解码触发
+│   ├── DecodePanel.vue← 解码面板：图片选择（按文件头识别，不限后缀）、密码、解码触发
 │   ├── TasksPanel.vue ← 任务列表：实时进度 + 历史记录
 │   ├── ToastHost.vue  ← Toast 通知容器
 │   └── SWStatus.vue   ← Service Worker 状态指示灯
@@ -164,7 +164,7 @@ npm run dev      # 开发 → http://localhost:3000
 ```
 
 1. 编码：拖放文件 → 可选密码 → 可选分卷大小 → 拖拽排序 → 生成图片
-2. 解码：拖放 BMP（支持多选）→ 输入密码 → 解码分卷 → 点选或批量下载
+2. 解码：拖放图片（不改后缀也认，按文件头识别，支持多选）→ 输入密码 → 解码分卷 → 点选或批量下载
 3. 任务：实时进度条，完成后保留记录供查阅
 
 ## 密码说明
