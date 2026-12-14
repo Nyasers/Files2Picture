@@ -19,7 +19,9 @@ import {
   BMP_HEADER_SIZE,
   VERSION_PARAMS,
   MAX_FILE_COUNT,
+  MAX_TABLE_PLAIN,
   decodeVarint,
+  inflateRaw,
 } from "./f2p7-const.js";
 import { TABLE_NONCE_INDEX, aesGcmDecrypt } from "./f2p7-encode.js";
 
@@ -126,7 +128,7 @@ export async function decodeHeader(blob) {
 
 // ── 文件表解析 ──────────────────────────────────
 
-function parseFileTable(plain, entryFlags) {
+function parseFileTable(plain, params) {
   let off = 0;
   const { value: fileCount, offset: o1 } = decodeVarint(plain, off);
   off = o1;
@@ -137,7 +139,7 @@ function parseFileTable(plain, entryFlags) {
   let acc = 0;
   const dec = new TextDecoder();
   for (let i = 0; i < fileCount; i++) {
-    if (entryFlags) {
+    if (params.entryFlags) {
       // v0 条目的 flags 字段，恒为 0；出现未知位就拒绝
       const fv = decodeVarint(plain, off);
       off = fv.offset;
@@ -148,13 +150,23 @@ function parseFileTable(plain, entryFlags) {
     off = sv.offset;
     const size = sv.value;
 
-    const pv = decodeVarint(plain, off);
-    off = pv.offset;
-    const pathLen = pv.value;
-    if (off + pathLen > plain.length)
-      throw new Error("E_TABLE: 条目 " + i + " 路径越界");
-    const pathBytes = plain.subarray(off, off + pathLen);
-    off += pathLen;
+    let pathBytes;
+    if (params.pathLen) {
+      // v0：显式 pathLen
+      const pv = decodeVarint(plain, off);
+      off = pv.offset;
+      const pathLen = pv.value;
+      if (off + pathLen > plain.length)
+        throw new Error("E_TABLE: 条目 " + i + " 路径越界");
+      pathBytes = plain.subarray(off, off + pathLen);
+      off += pathLen;
+    } else {
+      // v1：路径以 0x00 终止（路径本身不允许控制字符）
+      const nul = plain.indexOf(0, off);
+      if (nul < 0) throw new Error("E_TABLE: 条目 " + i + " 路径缺少终止符");
+      pathBytes = plain.subarray(off, nul);
+      off = nul + 1;
+    }
     const path = dec.decode(pathBytes);
 
     const perr = validatePath(path);
@@ -200,7 +212,15 @@ export async function decodeIndexSegment(blob, password, opts) {
     throw new Error("E_KEY: 文件表 GCM 认证失败（密码错误或数据损坏）");
   }
 
-  const parsed = parseFileTable(tablePlain, params.entryFlags);
+  if (params.tableCompressed) {
+    try {
+      tablePlain = await inflateRaw(tablePlain, MAX_TABLE_PLAIN);
+    } catch (e) {
+      throw new Error("E_TABLE: 文件表解压失败：" + (e.message || e));
+    }
+  }
+
+  const parsed = parseFileTable(tablePlain, params);
 
   const info = {
     blob: b,

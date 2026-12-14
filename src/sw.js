@@ -871,7 +871,7 @@ async function runEncode7(event, msg) {
   const { files, password, targetBmpSize, chunkSize, jobId } = msg;
   try {
     const specs = files.map((f) => ({ name: f.name, size: f.size }));
-    const segInfo = precomputeSegments7(specs, targetBmpSize);
+    const segInfo = await precomputeSegments7(specs, targetBmpSize);
     const startedAt = Date.now();
     const chunkKB =
       chunkSize >= 1024

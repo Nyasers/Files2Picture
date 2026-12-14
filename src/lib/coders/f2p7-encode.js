@@ -23,6 +23,7 @@ import {
   VERSION_PARAMS,
   MAX_FILE_COUNT,
   encodeVarint,
+  deflateRaw,
 } from "./f2p7-const.js";
 
 const DEFAULT_CHUNK_CAP = 4 * 1048576;
@@ -218,26 +219,29 @@ export function createBmp7Sink(headerBytes, push, chunkCap) {
 // ── 文件表明文 ──────────────────────────────────
 
 /**
- * 生成文件表明文：
- *   [varint fileCount] ( [varint flags]? [varint size] [varint pathLen] [path] )*
- * flags 只存在于 v0；v1 起条目从 size 开始。
+ * 生成文件表（v1 起压缩）：
+ *   v0: [varint fileCount] ( [varint flags][varint size][varint pathLen][path] )*
+ *   v1: [varint fileCount] ( [varint size][path][0x00] )*，整表 deflate-raw
  * @param {{name:string,size:number}[]} files
  * @param {number} [version] 默认当前版本，测试可用 0 生成旧布局
  */
-export function buildFileTable(files, version = F2P7_VERSION) {
-  const { entryFlags } = VERSION_PARAMS[version];
-  if (entryFlags === undefined)
-    throw new Error("未知版本 0x" + version.toString(16));
+export async function buildFileTable(files, version = F2P7_VERSION) {
+  const params = VERSION_PARAMS[version];
+  if (!params) throw new Error("未知版本 0x" + version.toString(16));
   const enc = new TextEncoder();
   const parts = [encodeVarint(files.length)];
   for (const f of files) {
     const path = enc.encode(f.name);
-    if (entryFlags) parts.push(encodeVarint(0));
+    if (params.entryFlags) parts.push(encodeVarint(0));
     parts.push(encodeVarint(f.size));
-    parts.push(encodeVarint(path.length));
+    if (params.pathLen) parts.push(encodeVarint(path.length));
+    if (!params.pathLen && path.includes(0))
+      throw new Error("文件名含 NUL，无法用终止符布局: " + JSON.stringify(f.name));
     parts.push(path);
+    if (!params.pathLen) parts.push(new Uint8Array(1));
   }
-  return concatBytes(parts);
+  const raw = concatBytes(parts);
+  return params.tableCompressed ? deflateRaw(raw) : raw;
 }
 
 // ── 全局文件数据读取（按全局偏移跨文件读）──────
@@ -287,12 +291,12 @@ async function readGlobalData(files, starts, offset, length) {
  * @param {number} targetBmpSize  0/负数 = 单卷
  * @returns {{segments:Array,fileTable:Uint8Array,fileTotalData:number,tableCipherLen:number,version:number}}
  */
-export function precomputeSegments(files, targetBmpSize, version = F2P7_VERSION) {
+export async function precomputeSegments(files, targetBmpSize, version = F2P7_VERSION) {
   if (files.length > MAX_FILE_COUNT)
     throw new Error(
       "文件数 " + files.length + " 超过上限 " + MAX_FILE_COUNT + "（解码端同值）",
     );
-  const fileTable = buildFileTable(files, version);
+  const fileTable = await buildFileTable(files, version);
   const tableCipherLen = fileTable.length + 16;
   const fileTotalData = files.reduce((s, f) => s + f.size, 0);
   const fixed = BMP_HEADER_SIZE + tableCipherLen;
@@ -506,7 +510,7 @@ async function writeDataBlocks(sink, files, starts, seg, key, material, opts, pr
  */
 export async function encodeAll(files, password, targetBmpSize, opts = {}) {
   const version = opts.version ?? F2P7_VERSION;
-  const segInfo = precomputeSegments(files, targetBmpSize, version);
+  const segInfo = await precomputeSegments(files, targetBmpSize, version);
   const job = {
     files,
     fileTable: segInfo.fileTable,

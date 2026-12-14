@@ -19,6 +19,14 @@
 - `detectF2P7Index` 遇到多个索引卷报错，不再静默取最后一个
 - 实测更正：PBKDF2 853793 次在 Chrome 里跑 116 ms、期间 rAF 最大帧间隔 7 ms，WebCrypto 不阻塞主线程，不需要搬 Worker
 
+### v1 补上表结构优化：路径 NUL 终止 + 表压缩
+
+- 条目改为 `[varint size][path][0x00]`，去掉 `pathLen`，每条再省 1 字节
+- 文件表整表 deflate-raw 压缩：1 万条目表密文 130–190 KB → 23–24 KB；解压上限 `MAX_TABLE_PLAIN = 512 MiB`
+- `precomputeSegments` / `buildFileTable` 改 async（压缩流是异步 API），sw.js / bench / 测试同步改 await
+- v0 保持旧布局（flags + pathLen，不压缩），解码端按版本分派
+- SPEC §4/§5/§8/§12/§15、DRAFT §2.2/§2.3/§2.4 同步
+
 ## 2026-12-14
 
 ### 像素区几何改为正方形
