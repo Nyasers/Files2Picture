@@ -188,15 +188,29 @@ test("C<1024 小卷：几十字节 + 小目标分卷能编能解", async () => {
   assert.ok(eqBytes(d.files[0].data, data));
 });
 
-test("C<1024：chooseGeometry 直接验证", () => {
-  // C 的最小值是 16（0 字节文件），其余都 >=16
-  for (const C of [16, 17, 66, 100, 400, 1023]) {
+test("chooseGeometry：像素区是装得下的最大正方形", () => {
+  const cases = [
+    16, 17, 66, 100, 400, 1023, 1040, 65536, 1 << 20, 64 * 1024 * 1024,
+    4 * 65535 * 65535, // 边长上限的那一档
+  ];
+  for (const C of cases) {
     const { w, h, tail } = chooseGeometry(C);
-    assert.equal(h, 1);
-    assert.equal(w, Math.max(1, Math.floor(C / 4)));
-    assert.equal(tail, C - 4 * w * h);
-    assert.ok(tail >= 0 && tail < 4 * w + 1);
+    assert.equal(w, h, "w 应等于 h, C=" + C);
+    assert.ok(4 * w * h <= C, "4wh 不应超过 C, C=" + C);
+    assert.ok(
+      4 * (w + 1) * (w + 1) > C,
+      "w 应是最大的, C=" + C + " w=" + w,
+    );
+    assert.equal(tail, C - 4 * w * h, "尾巴 = C - 4wh, C=" + C);
+    assert.ok(tail >= 0, "尾巴非负, C=" + C);
   }
+  // C 最小值 16：k=2，像素区正好装完，尾巴 0
+  assert.deepEqual(chooseGeometry(16), { w: 2, h: 2, tail: 0 });
+});
+
+test("chooseGeometry：边长超 biHeight 上限直接报错", () => {
+  const over = 4 * 65536 * 65536;
+  assert.throws(() => chooseGeometry(over), /上限/);
 });
 
 // ── 5. 错密码 ───────────────────────────────────
@@ -254,7 +268,7 @@ test("截断文件：抛错", async () => {
 
 // ── 8. bfSize 与尾巴 ────────────────────────────
 
-test("bfSize = bfOffBits + 4wh，实际 − bfSize = 尾巴，且尾巴 < 4w", async () => {
+test("bfSize = bfOffBits + 4wh，像素区为正方形，实际 − bfSize = 尾巴", async () => {
   for (const size of [1024, 1024 * 1024, 64 * 1024 * 1024 - 12345]) {
     const r = await encodeAll([mkFile("x.bin", rnd(size, 3))], "pw", 0);
     const blob = r.blobs[0];
@@ -262,9 +276,11 @@ test("bfSize = bfOffBits + 4wh，实际 − bfSize = 尾巴，且尾巴 < 4w", a
     const raw = await rawHeader(blob);
     const tail = blob.length - raw.bfSize;
     assert.equal(raw.bfSize - raw.bfOffBits, 4 * h.w * h.h, "bfSize-bfOffBits 应=4wh");
+    assert.equal(h.w, h.h, "像素区应为正方形");
     assert.equal(tail, h.C - 4 * h.w * h.h, "尾巴应=C-4wh");
     assert.equal(h.C, blob.length - raw.bfOffBits);
-    assert.ok(tail >= 0 && tail < 4 * h.w, "尾巴应落在 [0,4w)");
+    // 尾巴是「离能满足的那个正方形差多少」，上界是下一档的差额 4((k+1)²−k²)=8k+4
+    assert.ok(tail >= 0 && tail < 8 * h.w + 4, "尾巴应落在 [0, 8k+4)");
     assert.ok(4 * h.w * h.h <= h.C);
   }
 });
@@ -280,16 +296,16 @@ test("0 字节文件往返", async () => {
   assert.equal(d.files[0].data.length, 0);
 });
 
-test("0 字节文件：BMP 几何合法（bfSize=bfOffBits+4wh, 尾巴0, w=4, h=1）", async () => {
+test("0 字节文件：BMP 几何合法（bfSize=bfOffBits+4wh, 尾巴0, w=h=2）", async () => {
   const r = await encodeAll([mkFile("empty.bin", new Uint8Array(0))], "pw", 0);
   const blob = r.blobs[0];
   const h = await decodeHeader(blob);
   const raw = await rawHeader(blob);
   const tail = blob.length - raw.bfSize;
-  // 数据段最少一块 => C = 16，几何走进小卷分支
+  // 数据段最少一块 => C = 16 => k = 2，像素区正好 16 字节
   assert.equal(h.C, 16, "C 应为 16（一块空 tag）");
-  assert.equal(h.w, 4, "w 应为 4");
-  assert.equal(h.h, 1, "h 应为 1");
+  assert.equal(h.w, 2, "w 应为 2");
+  assert.equal(h.h, 2, "h 应为 2");
   assert.equal(raw.bfSize, raw.bfOffBits + 4 * h.w * h.h, "bfSize 应=bfOffBits+4wh");
   assert.equal(tail, 0, "尾巴应为 0");
   assert.equal(h.dataLen, 0, "dataLen 应为 0");
