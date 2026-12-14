@@ -18,11 +18,10 @@ import {
   BLOCK_CIPHER,
   BMP_HEADER_SIZE,
   VERSION_PARAMS,
+  MAX_FILE_COUNT,
   decodeVarint,
 } from "./f2p7-const.js";
 import { TABLE_NONCE_INDEX, aesGcmDecrypt } from "./f2p7-encode.js";
-
-const MAX_FILE_COUNT = 1000000;
 
 function asBlob(x) {
   return x instanceof Blob ? x : new Blob([x]);
@@ -127,7 +126,7 @@ export async function decodeHeader(blob) {
 
 // ── 文件表解析 ──────────────────────────────────
 
-function parseFileTable(plain) {
+function parseFileTable(plain, entryFlags) {
   let off = 0;
   const { value: fileCount, offset: o1 } = decodeVarint(plain, off);
   off = o1;
@@ -138,10 +137,12 @@ function parseFileTable(plain) {
   let acc = 0;
   const dec = new TextDecoder();
   for (let i = 0; i < fileCount; i++) {
-    const fv = decodeVarint(plain, off);
-    off = fv.offset;
-    const flags = fv.value;
-    if (flags !== 0) throw new Error("E_FLAGS: 条目 " + i + " flags=" + flags);
+    if (entryFlags) {
+      // v0 条目的 flags 字段，恒为 0；出现未知位就拒绝
+      const fv = decodeVarint(plain, off);
+      off = fv.offset;
+      if (fv.value !== 0) throw new Error("E_FLAGS: 条目 " + i + " flags=" + fv.value);
+    }
 
     const sv = decodeVarint(plain, off);
     off = sv.offset;
@@ -199,7 +200,7 @@ export async function decodeIndexSegment(blob, password, opts) {
     throw new Error("E_KEY: 文件表 GCM 认证失败（密码错误或数据损坏）");
   }
 
-  const parsed = parseFileTable(tablePlain);
+  const parsed = parseFileTable(tablePlain, params.entryFlags);
 
   const info = {
     blob: b,
@@ -263,7 +264,10 @@ function buildSegmentMap(indexInfo, dataSegments) {
   }
   const sorted = [...dataSegments].sort((a, b) => a.segID - b.segID);
   let cum = indexInfo.dataInIndex;
+  let expect = 1;
   for (const s of sorted) {
+    // 卷号必须从 1 连续；缺口之后的卷定位不可信，不纳入映射
+    if (s.segID !== expect) break;
     all.push({
       segID: s.segID,
       globalStart: cum,
@@ -274,8 +278,57 @@ function buildSegmentMap(indexInfo, dataSegments) {
       C: s.C,
     });
     cum += s.dataSize;
+    expect++;
   }
   return all;
+}
+
+/** 数据卷里缺失的中间卷号（末尾缺卷看不出来，由覆盖长度体现） */
+export function missingSegIDs(dataSegments) {
+  const ids = [...new Set(dataSegments.map((s) => s.segID))].sort((a, b) => a - b);
+  const missing = [];
+  let expect = 1;
+  for (const id of ids) {
+    while (expect < id) missing.push(expect++);
+    if (id >= expect) expect = id + 1;
+  }
+  return missing;
+}
+
+/**
+ * 按已选卷判定每个文件能否完整还原（SPEC §10 缺卷降级）。
+ *   available[i]：条目 i 完整落在连续覆盖区间内
+ *   coverageEnd：连续覆盖到的全局末尾（字节）
+ *   missingSegIDs：中间缺口卷号
+ *   missingTail：表内总量 − coverageEnd，末尾缺卷时为正值
+ */
+export function planAvailability(indexInfo, dataSegments) {
+  const segs = buildSegmentMap(indexInfo, dataSegments);
+  const coverageEnd = segs.length ? segs[segs.length - 1].globalEnd : 0;
+  const available = indexInfo.entries.map(
+    (e) => e.globalOffset + e.size <= coverageEnd,
+  );
+  return {
+    available,
+    coverageEnd,
+    missingSegIDs: missingSegIDs(dataSegments),
+    missingTail: Math.max(0, indexInfo.fileTotalData - coverageEnd),
+  };
+}
+
+function missingMessage(indexInfo, plan) {
+  const parts = [];
+  if (plan.missingSegIDs.length)
+    parts.push("缺少数据卷 segID=" + plan.missingSegIDs.join(","));
+  if (plan.missingTail > 0)
+    parts.push(
+      "数据量不足：已有 " +
+        plan.coverageEnd +
+        " / 需要 " +
+        indexInfo.fileTotalData +
+        " 字节",
+    );
+  return "E_MISSING: " + parts.join("；");
 }
 
 // ── 段内明文区间解密 ────────────────────────────
@@ -402,21 +455,26 @@ export async function decodeAll(blobs, password, opts = {}) {
   }
   dataSegments.sort((a, b) => a.segID - b.segID);
 
-  const totalData =
-    indexInfo.dataInIndex + dataSegments.reduce((s, x) => s + x.dataSize, 0);
-  if (totalData < indexInfo.fileTotalData && !opts.ignoreMissing) {
-    throw new Error(
-      "E_MISSING: 各卷数据量之和 " +
-        totalData +
-        " 小于文件总量 " +
-        indexInfo.fileTotalData,
-    );
+  const plan = planAvailability(indexInfo, dataSegments);
+  if (!opts.ignoreMissing && plan.coverageEnd < indexInfo.fileTotalData) {
+    throw new Error(missingMessage(indexInfo, plan));
   }
 
   const files = [];
   for (let i = 0; i < indexInfo.entries.length; i++) {
+    const e = indexInfo.entries[i];
+    if (!plan.available[i]) {
+      files.push({ name: e.name, size: e.size, data: null, missing: true });
+      continue;
+    }
     const data = await extractFileData(indexInfo, dataSegments, i);
-    files.push({ name: indexInfo.entries[i].name, size: indexInfo.entries[i].size, data });
+    files.push({ name: e.name, size: e.size, data });
   }
-  return { entries: indexInfo.entries, files, indexInfo, dataSegments };
+  return {
+    entries: indexInfo.entries,
+    files,
+    indexInfo,
+    dataSegments,
+    missing: plan.coverageEnd < indexInfo.fileTotalData ? plan : null,
+  };
 }

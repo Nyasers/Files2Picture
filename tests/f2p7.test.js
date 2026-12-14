@@ -32,6 +32,7 @@ import {
   encodeVarint,
   decodeVarint,
   F2P7_MARK,
+  F2P7_VERSION,
   BLOCK_CIPHER,
   BLOCK_SIZE,
 } from "../src/lib/coders/f2p7-const.js";
@@ -173,6 +174,59 @@ test("多卷：多个文件跨卷", async () => {
   for (let i = 0; i < files.length; i++) {
     assert.ok(eqBytes(d.files[i].data, contents[i]), "文件 " + i + " 不符");
   }
+});
+
+test("缺中间卷：报 E_MISSING 并指出卷号；ignoreMissing 只还原可用文件", async () => {
+  const names = ["a.bin", "b.bin", "c.bin", "d.bin", "e.bin"];
+  const datas = names.map((_, i) => rnd(50000, 40 + i));
+  const files = names.map((n, i) => mkFile(n, datas[i]));
+  const r = await encodeAll(files, "pw", 100 * 1024);
+  assert.ok(r.blobs.length >= 3, "应切出至少 3 卷，实际 " + r.blobs.length);
+
+  // 丢掉第一个数据卷（segID=1）
+  const keep = [r.blobs[0], ...r.blobs.slice(2)];
+  await assert.rejects(() => decodeAll(keep, "pw"), /E_MISSING.*segID=1/);
+
+  const d = await decodeAll(keep, "pw", { ignoreMissing: true });
+  assert.equal(d.files.length, 5, "files 与 entries 仍一一对应");
+  assert.ok(!d.files[0].missing, "a.bin 完整落在索引卷内，应可用");
+  assert.ok(eqBytes(d.files[0].data, datas[0]));
+  assert.ok(!d.files[1].missing, "b.bin 也在索引卷覆盖内");
+  assert.ok(eqBytes(d.files[1].data, datas[1]));
+  assert.ok(d.files[2].missing, "c.bin 跨过缺口，应标记缺失");
+  assert.equal(d.files[2].data, null);
+  assert.deepEqual(d.missing.missingSegIDs, [1]);
+  assert.ok(d.missing.missingTail > 0);
+});
+
+test("缺末尾卷：E_MISSING；可用文件按连续覆盖区间判定", async () => {
+  const names = ["a.bin", "b.bin", "c.bin", "d.bin", "e.bin"];
+  const datas = names.map((_, i) => rnd(50000, 50 + i));
+  const files = names.map((n, i) => mkFile(n, datas[i]));
+  const r = await encodeAll(files, "pw", 100 * 1024);
+  const keep = r.blobs.slice(0, r.blobs.length - 1);
+  await assert.rejects(() => decodeAll(keep, "pw"), /E_MISSING/);
+
+  const d = await decodeAll(keep, "pw", { ignoreMissing: true });
+  assert.ok(!d.files[0].missing);
+  assert.ok(eqBytes(d.files[0].data, datas[0]));
+  assert.equal(d.missing.missingSegIDs.length, 0, "末尾缺卷看不出卷号");
+  assert.ok(d.missing.missingTail > 0);
+  const last = d.files[d.files.length - 1];
+  assert.ok(last.missing, "最后一个文件应缺失");
+});
+
+test("多个索引卷：decodeAll 报错", async () => {
+  const r = await encodeAll([mkFile("x.bin", rnd(100, 3))], "pw", 0);
+  await assert.rejects(
+    () => decodeAll([r.blobs[0], r.blobs[0]], "pw"),
+    /多个索引卷/,
+  );
+});
+
+test("文件数超过上限：编码端直接拒绝", () => {
+  const fake = new Array(1_000_001).fill({ name: "x", size: 0 });
+  assert.throws(() => precomputeSegments(fake, 0), /超过上限/);
 });
 
 // ── 4. C < 1024 的小卷 ──────────────────────────
@@ -353,6 +407,34 @@ test("0 字节文件 + 非空文件混合", async () => {
   assert.equal(d.files[2].data.length, 0);
 });
 
+test("当前版本 0x0001：条目不再带 flags 空字节", async () => {
+  const r = await encodeAll([mkFile("a.bin", rnd(10, 1))], "pw", 0);
+  const h = await decodeHeader(r.blobs[0]);
+  assert.equal(h.version, 0x0001);
+  // 表 = fileCount(1) + size(1) + pathLen(1) + "a.bin"(5) = 8，密文 +16 = 24
+  assert.equal(h.tableCipherLen, 24, "v1 每条不应再占 flags 字节");
+});
+
+test("v0 旧产物仍可解（条目带 flags）", async () => {
+  const data = rnd(3000, 17);
+  const r = await encodeAll([mkFile("old.bin", data)], "pw", 0, { version: 0 });
+  const h = await decodeHeader(r.blobs[0]);
+  assert.equal(h.version, 0);
+  // 表 = 1 + flags(1) + size(2) + pathLen(1) + "old.bin"(7) = 12，密文 28
+  assert.equal(h.tableCipherLen, 28);
+  const d = await decodeAll(r.blobs, "pw");
+  assert.ok(eqBytes(d.files[0].data, data));
+  assert.equal(d.files[0].name, "old.bin");
+});
+
+test("未知版本号报 E_BMP", async () => {
+  const r = await encodeAll([mkFile("x.bin", rnd(10, 2))], "pw", 0);
+  const b = new Uint8Array(r.blobs[0]);
+  b[8] = 0x02;
+  b[9] = 0x00;
+  await assert.rejects(() => decodeHeader(b), /E_BMP/);
+});
+
 // ── 附加：头部字段与 varint ─────────────────────
 
 test("BMP 头字段挪用符合规格", async () => {
@@ -360,7 +442,7 @@ test("BMP 头字段挪用符合规格", async () => {
   const raw = await rawHeader(r.blobs[0]);
   const h = await decodeHeader(r.blobs[0]);
   assert.equal(raw.bfReserved1, F2P7_MARK);
-  assert.equal(raw.bfReserved2, 0x0000);
+  assert.equal(raw.bfReserved2, F2P7_VERSION);
   assert.equal(raw.segID, 0);
   assert.equal(raw.bfOffBits, 54 + h.tableCipherLen);
 });

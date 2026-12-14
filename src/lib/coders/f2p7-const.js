@@ -6,8 +6,8 @@
 /** 格式标识，落在 BMP 头 bfReserved1（offset 6，u16 小端） */
 export const F2P7_MARK = 0x0721;
 
-/** 版本号，落在 BMP 头 bfReserved2（offset 8，u16 小端） */
-export const F2P7_VERSION = 0x0000;
+/** 当前写出的版本号，落在 BMP 头 bfReserved2（offset 8，u16 小端） */
+export const F2P7_VERSION = 0x0001;
 
 /** 单块明文上限 512 KiB */
 export const BLOCK_SIZE = 524288;
@@ -18,12 +18,17 @@ export const BLOCK_CIPHER = 524304;
 /** 54 字节标准 BMP 头 */
 export const BMP_HEADER_SIZE = 54;
 
+/** 文件表条目数上限，编解码共用（防畸形表把解析拖死） */
+export const MAX_FILE_COUNT = 1_000_000;
+
 /**
- * 版本 → 固定参数。iter 与块大小由版本号唯一确定，不存文件。
- *   版本 0：iter = 853793 (0x0D0721)，块大小 512 KiB
+ * 版本 → 固定参数。iter、块大小与条目布局由版本号唯一确定，不存文件。
+ *   0x0000：条目首字段有 1 字节 flags（恒 0），iter 853793，块 512 KiB
+ *   0x0001：条目不再带 flags，其余同 0x0000
  */
 export const VERSION_PARAMS = {
-  0x0000: { iter: 853793, blockSize: 524288 },
+  0x0000: { iter: 853793, blockSize: 524288, entryFlags: true },
+  0x0001: { iter: 853793, blockSize: 524288, entryFlags: false },
 };
 
 /**

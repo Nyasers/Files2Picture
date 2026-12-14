@@ -21,6 +21,7 @@ import {
   BLOCK_CIPHER,
   BMP_HEADER_SIZE,
   VERSION_PARAMS,
+  MAX_FILE_COUNT,
   encodeVarint,
 } from "./f2p7-const.js";
 
@@ -137,7 +138,7 @@ export function chooseGeometry(C) {
 
 /**
  * 构造 54 字节 F2P7 BMP 头。
- * @param {{w:number,h:number,bfSize:number,bfOffBits:number,batchId:number,segID:number,material:Uint8Array}} p
+ * @param {{w:number,h:number,bfSize:number,bfOffBits:number,batchId:number,segID:number,material:Uint8Array,version?:number}} p
  */
 export function buildBmp7Header(p) {
   const hdr = new Uint8Array(BMP_HEADER_SIZE);
@@ -147,7 +148,7 @@ export function buildBmp7Header(p) {
   // bfSize 是 32 位字段，超过 4 GiB 截断为 0xFFFFFFFF（解码端不看它）
   v.setUint32(2, p.bfSize > 0xffffffff ? 0xffffffff : p.bfSize >>> 0, true);
   v.setUint16(6, F2P7_MARK, true);
-  v.setUint16(8, F2P7_VERSION, true);
+  v.setUint16(8, p.version ?? F2P7_VERSION, true);
   v.setUint32(10, p.bfOffBits >>> 0, true);
   v.setUint32(14, 40, true);
   v.setInt32(18, p.w, true);
@@ -218,15 +219,20 @@ export function createBmp7Sink(headerBytes, push, chunkCap) {
 
 /**
  * 生成文件表明文：
- *   [varint fileCount] ( [varint flags=0][varint size][varint pathLen][path] )*
+ *   [varint fileCount] ( [varint flags]? [varint size] [varint pathLen] [path] )*
+ * flags 只存在于 v0；v1 起条目从 size 开始。
  * @param {{name:string,size:number}[]} files
+ * @param {number} [version] 默认当前版本，测试可用 0 生成旧布局
  */
-export function buildFileTable(files) {
+export function buildFileTable(files, version = F2P7_VERSION) {
+  const { entryFlags } = VERSION_PARAMS[version];
+  if (entryFlags === undefined)
+    throw new Error("未知版本 0x" + version.toString(16));
   const enc = new TextEncoder();
   const parts = [encodeVarint(files.length)];
   for (const f of files) {
     const path = enc.encode(f.name);
-    parts.push(encodeVarint(0));
+    if (entryFlags) parts.push(encodeVarint(0));
     parts.push(encodeVarint(f.size));
     parts.push(encodeVarint(path.length));
     parts.push(path);
@@ -279,10 +285,14 @@ async function readGlobalData(files, starts, offset, length) {
  * 规划分卷。
  * @param {{name:string,size:number}[]} files
  * @param {number} targetBmpSize  0/负数 = 单卷
- * @returns {{segments:Array,fileTable:Uint8Array,fileTotalData:number,tableCipherLen:number}}
+ * @returns {{segments:Array,fileTable:Uint8Array,fileTotalData:number,tableCipherLen:number,version:number}}
  */
-export function precomputeSegments(files, targetBmpSize) {
-  const fileTable = buildFileTable(files);
+export function precomputeSegments(files, targetBmpSize, version = F2P7_VERSION) {
+  if (files.length > MAX_FILE_COUNT)
+    throw new Error(
+      "文件数 " + files.length + " 超过上限 " + MAX_FILE_COUNT + "（解码端同值）",
+    );
+  const fileTable = buildFileTable(files, version);
   const tableCipherLen = fileTable.length + 16;
   const fileTotalData = files.reduce((s, f) => s + f.size, 0);
   const fixed = BMP_HEADER_SIZE + tableCipherLen;
@@ -312,7 +322,7 @@ export function precomputeSegments(files, targetBmpSize) {
       dataOffset: 0,
       dataSize: fileTotalData,
     });
-    return { segments: [seg], fileTable, fileTotalData, tableCipherLen };
+    return { segments: [seg], fileTable, fileTotalData, tableCipherLen, version };
   }
 
   const T = targetBmpSize;
@@ -371,7 +381,7 @@ export function precomputeSegments(files, targetBmpSize) {
     }
   }
 
-  return { segments, fileTable, fileTotalData, tableCipherLen };
+  return { segments, fileTable, fileTotalData, tableCipherLen, version };
 }
 
 // ── 编码 ────────────────────────────────────────
@@ -388,7 +398,8 @@ export async function encodeIndexSegment(seg, job, push, closeStream, opts) {
 
   const material = job.material || randomBytes(8);
   const batchId = job.batchId != null ? job.batchId : randomU32();
-  const iter = VERSION_PARAMS[F2P7_VERSION].iter;
+  const version = job.version ?? F2P7_VERSION;
+  const iter = VERSION_PARAMS[version].iter;
   const key = job.key || (await deriveEncKeyGcm(password, material, iter));
 
   // 表段密文（整段一次 GCM，nonce 序号 0xFFFFFFFF）
@@ -407,6 +418,7 @@ export async function encodeIndexSegment(seg, job, push, closeStream, opts) {
     batchId,
     segID: 0,
     material,
+    version,
   });
   const sink = createBmp7Sink(header, push, job.chunkCap);
 
@@ -424,6 +436,7 @@ export async function encodeIndexSegment(seg, job, push, closeStream, opts) {
   job.batchId = batchId;
   job.indexMaterial = material;
   job.iter = iter;
+  job.version = version;
   opts?.onProgress?.(1);
 }
 
@@ -439,6 +452,7 @@ export async function encodeDataSegment(seg, job, push, closeStream, opts) {
 
   const material = randomBytes(8); // 数据卷各自独立 material，不参与 KDF
   const batchId = job.batchId >>> 0;
+  const version = job.version ?? F2P7_VERSION;
 
   const header = buildBmp7Header({
     w: seg.w,
@@ -448,6 +462,7 @@ export async function encodeDataSegment(seg, job, push, closeStream, opts) {
     batchId,
     segID: seg.segID,
     material,
+    version,
   });
   const sink = createBmp7Sink(header, push, job.chunkCap);
 
@@ -490,12 +505,14 @@ async function writeDataBlocks(sink, files, starts, seg, key, material, opts, pr
  * @returns {Promise<{blobs:Uint8Array[], segInfo:object}>}
  */
 export async function encodeAll(files, password, targetBmpSize, opts = {}) {
-  const segInfo = precomputeSegments(files, targetBmpSize);
+  const version = opts.version ?? F2P7_VERSION;
+  const segInfo = precomputeSegments(files, targetBmpSize, version);
   const job = {
     files,
     fileTable: segInfo.fileTable,
     password,
     chunkCap: opts.chunkCap,
+    version,
   };
   const blobs = [];
   for (const seg of segInfo.segments) {

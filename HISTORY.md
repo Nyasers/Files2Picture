@@ -1,5 +1,24 @@
 # 更新日志
 
+## 2026-12-15
+
+### 去掉条目 flags 空字节，升版本 0x0001
+
+- 条目布局从 `[flags][size][pathLen][path]` 改为 `[size][pathLen][path]`，每条少 1 字节
+- `F2P7_VERSION` 升到 `0x0001`，编码端只出 v1；v0 留在 `VERSION_PARAMS` 里，解码端照旧能解
+- 版本表新增 `entryFlags`，解析器按版本决定是否读 flags；v0 的 `E_FLAGS` 保留
+- `buildFileTable` / `precomputeSegments` / `encodeAll` 接受可选版本参数，测试用 0 造旧产物验证兼容
+- SPEC §5/§11/§12/§13、DRAFT §2.2/§2.3/§5.5、README 头表同步
+
+### 补上总览里列出的几处缺口
+
+- 缺卷降级真正落地：新增 `planAvailability` / `missingSegIDs`，按 `segID` 连续累加的 `coverageEnd` 判定每个文件能否完整还原；缺口之后的卷不再错位到 `E_BLOCK`
+- `decodeAll(..., { ignoreMissing: true })` 现在跳过缺失条目、其余照解，`files[i]` 用 `missing: true`、`data: null` 占位
+- 解码结果列表给缺失条目打「缺卷」标并禁用勾选与下载，批量下载只下可还原的；toast 报可还原数量
+- `MAX_FILE_COUNT = 1,000,000` 提到 `f2p7-const.js`，编解码共用，编码端超限直接报错；README 从 2³² 改成同值
+- `detectF2P7Index` 遇到多个索引卷报错，不再静默取最后一个
+- 实测更正：PBKDF2 853793 次在 Chrome 里跑 116 ms、期间 rAF 最大帧间隔 7 ms，WebCrypto 不阻塞主线程，不需要搬 Worker
+
 ## 2026-12-14
 
 ### 像素区几何改为正方形
