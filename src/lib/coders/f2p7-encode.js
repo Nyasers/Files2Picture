@@ -115,33 +115,22 @@ export function plainForCipherBudget(budget) {
 
 // ── 像素区几何 ──────────────────────────────────
 
-export const CANDIDATE_WIDTHS = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
+/** BMP 边长上限，与解码端 biHeight 校验同值 */
+const MAX_SIDE = 65535;
 
 /**
- * 由密文总长 C 选 w / h，使尾巴最短（SPEC §6）。
- *   C < 1024：w = max(1, floor(C/4))、h = 1（C = 0 时像素区为空）。
+ * 由密文总长 C 选 w / h：像素区取装得下的最大正方形（SPEC §6）。
+ *   k = max(1, floor(sqrt(floor(C / 4)))),  w = h = k,  尾巴 = C − 4k²
  * @returns {{ w: number, h: number, tail: number }}
  */
 export function chooseGeometry(C) {
-  if (C < 1024) {
-    // C 最小为 16（数据段一个空块），w=4/h=1/尾巴 0 恒成立
-    const w = Math.max(1, Math.floor(C / 4));
-    const h = 1;
-    return { w, h, tail: C - 4 * w * h };
-  }
-  let best = null;
-  for (const w of CANDIDATE_WIDTHS) {
-    const h = Math.floor(C / (4 * w));
-    if (h < 1 || h > 65535) continue;
-    const tail = C - 4 * w * h;
-    if (best === null || tail < best.tail) best = { w, h, tail };
-  }
-  if (best === null) {
-    // 理论上 C≥1024 时 w=256 一定给出 h≥1，除非 C>256×4×65535 全超上限，
-    // 那时退回 h=65535 的最近宽度。
-    throw new Error("无法为 C=" + C + " 选出合法像素几何");
-  }
-  return best;
+  // C 最小为 16（数据段一个空块）：k ≥ 2，4k² ≤ C 恒成立，尾巴非负
+  const k = Math.max(1, Math.floor(Math.sqrt(Math.floor(C / 4))));
+  if (k > MAX_SIDE)
+    throw new Error(
+      "C=" + C + " 需要边长 " + k + "，超出 BMP 边长上限 " + MAX_SIDE,
+    );
+  return { w: k, h: k, tail: C - 4 * k * k };
 }
 
 // ── BMP 头 ──────────────────────────────────────

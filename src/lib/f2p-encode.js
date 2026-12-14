@@ -10,7 +10,6 @@ export {
   dataCipherLen,
   plainForCipherBudget,
   chooseGeometry,
-  CANDIDATE_WIDTHS,
   buildFileTable,
   precomputeSegments,
   encodeIndexSegment,
