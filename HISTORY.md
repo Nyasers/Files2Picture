@@ -35,6 +35,12 @@
 - 解码不再重复跑 KDF：`decodeIndexSegment(..., { extractable: true })` 的 key 直接导给 SW，省一次 116 ms PBKDF2
 - SPEC §2/§7/§8/§10/§12/§13/§14、DRAFT、README、代码注释同步
 
+### 输出文件名：卷号按实际宽度对齐，单卷不带编号
+
+- 新增 `volumeFileName(id, idx, segCount)`（`f2p7-const.js`），`sw.js` 两处文件名改用它
+- 单卷：`F2P.<shortId>.bmp`；多卷：`F2P.<shortId>.<hex 卷号>.bmp`，宽度按最大卷号的十六进制位数（2 卷 1 位，17 卷 2 位，257 卷 3 位）
+- 之前固定 8 位（`00000000`），单卷也带 `.0`
+
 ## 2026-12-14
 
 ### 像素区几何改为正方形

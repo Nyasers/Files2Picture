@@ -35,6 +35,7 @@ import {
   F2P7_VERSION,
   BLOCK_CIPHER,
   BLOCK_SIZE,
+  volumeFileName,
 } from "../src/lib/coders/f2p7-const.js";
 
 // ── 工具 ────────────────────────────────────────
@@ -462,6 +463,16 @@ test("v1 块大小 1 MiB：数据 tag 按 1 MiB 一块计；v0 仍 512 KiB", asy
   const h0 = await decodeHeader(r0.blobs[0]);
   assert.equal(h0.blockSize, 524288);
   assert.equal(h0.C, data.length + 16 * 5, "2 MiB + 1 字节 = 5 块");
+});
+
+test("volumeFileName：单卷无编号，多卷按实际宽度对齐", () => {
+  assert.equal(volumeFileName(1000, 0, 1), "F2P.rs.bmp");
+  assert.equal(volumeFileName(1000, 0, 2), "F2P.rs.0.bmp");
+  assert.equal(volumeFileName(1000, 1, 2), "F2P.rs.1.bmp");
+  assert.equal(volumeFileName(1000, 15, 16), "F2P.rs.f.bmp");
+  assert.equal(volumeFileName(1000, 0, 17), "F2P.rs.00.bmp");
+  assert.equal(volumeFileName(1000, 16, 17), "F2P.rs.10.bmp");
+  assert.equal(volumeFileName(1000, 255, 257), "F2P.rs.0ff.bmp");
 });
 
 // ── 附加：头部字段与 varint ─────────────────────

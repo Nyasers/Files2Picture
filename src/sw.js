@@ -18,6 +18,7 @@ import {
   decodeHeader as decodeHeader7,
   extractFileDataRange as extractFileDataRange7,
 } from "./lib/coders/f2p7-decode.js";
+import { volumeFileName } from "./lib/coders/f2p7-const.js";
 
 // ═══════════════════════════════════════════════
 // PWA 缓存配置 — hash-manifest 驱动，替代 TTL SWR
@@ -400,9 +401,7 @@ self.addEventListener("fetch", async (event) => {
         if (encGroup) {
           if (isNaN(i) || i >= encGroup.segCount)
             return new Response("索引无效", { status: 400 });
-          const shortId = (+id || Date.now()).toString(36);
-          const fileName =
-            "F2P." + shortId + "." + i.toString(16).padStart(8, "0") + ".bmp";
+          const fileName = volumeFileName(id, i, encGroup.segCount);
           const hash = await computeFileHash(id, i);
           fileRoutes.set(hash, { id, idx: i, kind: "encode" });
           return Response.redirect(
@@ -957,9 +956,7 @@ async function serveEncodeSegmentStream(id, idx) {
   const group = pendingEncodeGroups.get(id);
   if (!group) return new Response("分组不存在", { status: 404 });
 
-  const shortId = (+id || Date.now()).toString(36);
-  const fileName =
-    "F2P." + shortId + "." + idx.toString(16).padStart(8, "0") + ".bmp";
+  const fileName = volumeFileName(id, idx, group.segCount);
 
   // 创建延期响应：编码协调器完成后会 resolve 这个 stream
   let resolveStream;

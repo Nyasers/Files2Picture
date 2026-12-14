@@ -137,3 +137,15 @@ export function varintSize(value) {
   }
   return n;
 }
+
+/**
+ * 编码产物下载文件名：
+ *   单卷：F2P.<shortId>.bmp（不附加卷号）
+ *   多卷：F2P.<shortId>.<卷号>.bmp，卷号十六进制，宽度按最大卷号的实际位数对齐
+ */
+export function volumeFileName(id, idx, segCount) {
+  const shortId = (+id || Date.now()).toString(36);
+  if (segCount <= 1) return "F2P." + shortId + ".bmp";
+  const width = Math.max(1, (segCount - 1).toString(16).length);
+  return "F2P." + shortId + "." + idx.toString(16).padStart(width, "0") + ".bmp";
+}
