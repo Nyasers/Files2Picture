@@ -57,9 +57,9 @@ off  size  field             内容
 - `biClrUsed` 保持 0：解码器会读它（Skia 读成 `numColors`），非 0 就意味着存在颜色表，是异常形态。
 - `biHeight` 取正值（底行优先）。像素区是密文，呈什么样都是噪声，行序对可观察结果零影响；取正值只是因为它是 BMP 最古老也最兼容的写法。
 
-`iter` 不存。它跟块大小一样属于「该版本固定参数」，由 `bfReserved2` 里的版本号唯一确定：版本 `0x0000` 与 `0x0001` 都是 `iter = 853793`（`0x0D0721`）、块大小 512 KiB，差别在条目布局（第 5 节）与表是否压缩（第 4 节）。编码端写出当前版本 `0x0001`，解码端两个版本都认。将来要提强度就开新版本，解码端查表得参。
+`iter` 不存。它跟块大小一样属于「该版本固定参数」，由 `bfReserved2` 里的版本号唯一确定：版本 `0x0000` 与 `0x0001` 都是 `iter = 853793`（`0x0D0721`）；块大小 v0 为 512 KiB、v1 为 1 MiB；差别还有条目布局（第 5 节）与表是否压缩（第 4 节）。编码端写出当前版本 `0x0001`，解码端两个版本都认。将来要提强度就开新版本，解码端查表得参。
 
-`dataLen` 不存。它是可推的：密文总长 `C = 实际字节数 − bfOffBits` 直接可得，块数 `n = ceil(C / 524304)`（每块比明文多 16 字节 tag），`dataLen = C − 16n`。两步解出，没有歧义。
+`dataLen` 不存。它是可推的：密文总长 `C = 实际字节数 − bfOffBits` 直接可得，块数 `n = ceil(C / (blockSize + 16))`（每块比明文多 16 字节 tag；v0 `blockSize` = 512 KiB，v1 = 1 MiB），`dataLen = C − 16n`。两步解出，没有歧义。
 
 ## 3. material（8 字节，在头里）
 
@@ -144,7 +144,7 @@ key = PBKDF2-SHA256(password ?? "", 索引卷 material, iter, 32 字节)
 
 ```
 表段   [54, bfOffBits)       整段一次 GCM
-数据段 [bfOffBits, EOF)      每 512 KiB 一块，块序号从 0 起
+数据段 [bfOffBits, EOF)      每块 blockSize 一块（v0 512 KiB，v1 1 MiB），块序号从 0 起
 ```
 
 两者 nonce 的序号域不同，不会撞：
@@ -152,24 +152,24 @@ key = PBKDF2-SHA256(password ?? "", 索引卷 material, iter, 32 字节)
 ```
 nonce(12) = material[0..8] || u32BE(域内序号)
 表段序号   = 0xFFFFFFFF（固定，不参与块计数）
-数据块序号 = 0 .. n−1，n = ceil(C / 524304)
+数据块序号 = 0 .. n−1，n = ceil(C / (blockSize + 16))
 ```
 
-表段不是“第 0 块”，它的长度由 `bfOffBits` 直接给出，不受 512 KiB 约束：密文长 = `bfOffBits − 54`，明文长 = 密文长 − 16。
+表段不是“第 0 块”，它的长度由 `bfOffBits` 直接给出，不受块大小约束：密文长 = `bfOffBits − 54`，明文长 = 密文长 − 16。
 
 数据段从 `bfOffBits` 起：
 
 ```
-数据块 j 偏移   = bfOffBits + j × 524304
-数据块 j 密文长 = min(524304, 剩余字节)
+数据块 j 偏移   = bfOffBits + j × (blockSize + 16)
+数据块 j 密文长 = min(blockSize + 16, 剩余字节)
 数据块 j 明文长 = 密文长 − 16
 ```
 
 数据段**最少一块**：`dataLen = 0` 时也输出一个空明文块，密文 16 字节（只有 tag）。所以 `C ≥ 16`，像素区几何总能成立。
 
-单块明文最长 512 KiB（524288 字节），最后一块可以短。数据密文跨过像素区与尾巴的边界，块边界与像素行无关。
+单块明文最长 blockSize（v0 512 KiB，v1 1 MiB），最后一块可以短。数据密文跨过像素区与尾巴的边界，块边界与像素行无关。
 
-GCM 对单次调用的长度没有对齐要求：它走 CTR，末尾不足 16 字节也不需要填充。唯一硬上限是单条消息 `2^39 − 256` bit（约 68.7 GB），来自 NIST SP 800-38D，512 KiB 与几 MB 的表都差得远。
+GCM 对单次调用的长度没有对齐要求：它走 CTR，末尾不足 16 字节也不需要填充。唯一硬上限是单条消息 `2^39 − 256` bit（约 68.7 GB），来自 NIST SP 800-38D，1 MiB 的块与几 MB 的表都差得远。
 
 密码正确性由表段认证失败直接暴露。数据卷没有表段，混批靠 `batchId` 与索引卷比对；真正的同批保证来自 GCM——不同批的 `material` 不同，nonce 不同，解出来的 tag 必错。
 
@@ -184,7 +184,7 @@ GCM 对单次调用的长度没有对齐要求：它走 CTR，末尾不足 16 �
 表密文      = 表明文 + 16
 fixed       = 54 + 表密文                索引卷固定开销
 indexCap    = T − fixed                   索引卷可放的文件数据
-数据卷容量   满足 54 + dataLen + 16×ceil(dataLen / 524288) ≤ T
+数据卷容量   满足 54 + dataLen + 16×ceil(dataLen / blockSize) ≤ T
 dataInIndex = min(indexCap, 文件数据总量)
 其余按数据卷容量切分
 ```
@@ -221,14 +221,14 @@ dataInIndex = min(indexCap, 文件数据总量)
    校验 biBitCount == 32、biCompression == 0
    取 bfOffBits、w、h、segID、batchId、material
    校验 bfOffBits ≥ 54 且 ≤ 实际字节数
-2. C = 实际字节数 − bfOffBits；n = ceil(C / 524304)
+2. C = 实际字节数 − bfOffBits；n = ceil(C / (blockSize + 16))
    dataLen = C − 16n
 3. 索引卷：派生 key（`iter` 由版本号查得），整段解表（偏移 54，长 bfOffBits − 54）
    认证失败即密码错误
 4. 解表：读 fileCount，逐条解析，结束位置必须等于明文末尾
 5. 按 size 累加得每个文件的全局偏移与文件数据总量
 6. 按 `segID` 连续累加得 `coverageEnd`，与表内文件总量比对，不足即缺卷
-7. 数据块按偏移与 524288 切分，逐块解密并验 tag
+7. 数据块按偏移与 blockSize 切分，逐块解密并验 tag
 8. 按全局偏移切分文件
 ```
 
@@ -254,7 +254,7 @@ dataInIndex = min(indexCap, 文件数据总量)
 |---|---|
 | BMP 头 | 54 / 卷 |
 | 文件表块 tag | 16 |
-| 数据块 tag | 16 / 512 KiB = 0.0031% |
+| 数据块 tag | 16 / blockSize（v0 0.0031%，v1 0.0015%） |
 | 每条目 | size 的 varint + path + 1 字节 NUL（v0 是 flags + size + pathLen，多 2 字节）；整表 deflate-raw |
 | 填充 | 0 |
 
@@ -271,7 +271,7 @@ dataInIndex = min(indexCap, 文件数据总量)
 | 元数据长度来源 | 解析推算 | `bfOffBits` |
 | 字段宽度 | 定长，`dataLen` 只装 32 位 | varint，真 64 位 |
 | 扩展方式 | 改版本 | 改版本（v0 曾留 `flags`，v1 已删） |
-| 完整性 | 无，篡改静默产出垃圾 | 每 512 KiB 一块 GCM 认证 |
+| 完整性 | 无，篡改静默产出垃圾 | 每块（v0 512 KiB / v1 1 MiB）GCM 认证 |
 | 失败定位 | 无 | 卷号 + 块号 |
 | 像素区尾部 | 尾巴承载数据，`bfSize` 之外 | 尾巴承载密文，`bfSize` 之外 |
 | 解码 | 解到够用 + 重试 | 长度由实际字节数推出，按块解 |
@@ -293,7 +293,7 @@ dataInIndex = min(indexCap, 文件数据总量)
 
 结论：GCM 与 CTR 同速（0.95–1.09×），而单独算一遍 CRC32C 要多 42 ms。块级认证比「CTR 加逐文件 CRC」便宜一个数量级。
 
-块大小扫过 256–768 KiB，差异全部落在噪声里（同一会话内同一条命令能差 58%），而且端到端瓶颈是磁盘（写入 364 MB/s），加密多快都会被它盖住。所以块大小按非性能标准定：取 512 KiB，tag 密度 0.0031%，随机访问粒度仍在一兆以内。
+块大小扫过 256–768 KiB，差异全部落在噪声里（同一会话内同一条命令能差 58%），而且端到端瓶颈是磁盘（写入 364 MB/s），加密多快都会被它盖住。所以块大小按非性能标准定：v0 取 512 KiB，v1 取 1 MiB（tag 密度 0.0015%，随机访问粒度 1 MiB，仍是同一量级）。
 
 ## 15. 不压缩文件数据
 

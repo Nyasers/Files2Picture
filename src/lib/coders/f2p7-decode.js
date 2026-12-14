@@ -4,8 +4,8 @@
 //
 //  文件 = [54B BMP 头][文件表密文][像素区 4wh][尾巴]
 //  · 表段：偏移 54 起，长 bfOffBits − 54，整段一次 GCM（nonce 序号 0xFFFFFFFF）
-//  · 数据段：bfOffBits 起，每 512 KiB 一块，块序号 0..n−1
-//  · dataLen 不存：C = 实际字节数 − bfOffBits，n = ceil(C / 524304)，
+//  · 数据段：bfOffBits 起，每块 blockSize（v0 512 KiB / v1 1 MiB），块序号 0..n−1
+//  · dataLen 不存：C = 实际字节数 − bfOffBits，n = ceil(C / (blockSize + 16))，
 //    dataLen = C − 16n
 // ═══════════════════════════════════════════════
 "use strict";
@@ -15,7 +15,6 @@ import { deriveEncKeyGcm } from "../f2p-core.js";
 import {
   F2P7_MARK,
   BLOCK_SIZE,
-  BLOCK_CIPHER,
   BMP_HEADER_SIZE,
   VERSION_PARAMS,
   MAX_FILE_COUNT,
@@ -74,6 +73,7 @@ export async function decodeHeader(blob) {
   const version = v.getUint16(8, true);
   if (!(version in VERSION_PARAMS))
     throw new Error("E_BMP: 未知版本 0x" + version.toString(16));
+  const params = VERSION_PARAMS[version];
 
   const bpp = v.getUint16(28, true);
   if (bpp !== 32) throw new Error("E_BMP: 非 32-bit（" + bpp + "）");
@@ -96,7 +96,7 @@ export async function decodeHeader(blob) {
   let n = 0;
   let dataLen = 0;
   if (C > 0) {
-    n = Math.ceil(C / BLOCK_CIPHER);
+    n = Math.ceil(C / (params.blockSize + 16));
     dataLen = C - 16 * n;
     if (dataLen < 0)
       throw new Error("E_GEOM: 密文长度不足以容纳 GCM tag（C=" + C + "）");
@@ -120,6 +120,7 @@ export async function decodeHeader(blob) {
     tableCipherLen,
     dataLen,
     version,
+    blockSize: params.blockSize,
     bfSize,
     size,
     C,
@@ -200,7 +201,9 @@ export async function decodeIndexSegment(blob, password, opts) {
     throw new Error("E_KEY: 索引卷缺少文件表段");
 
   const params = VERSION_PARAMS[hdr.version];
-  const key = await deriveEncKeyGcm(password, hdr.material, params.iter);
+  const key = await deriveEncKeyGcm(
+    password, hdr.material, params.iter, opts?.extractable,
+  );
 
   const tableCipher = new Uint8Array(
     await b.slice(BMP_HEADER_SIZE, hdr.bfOffBits).arrayBuffer(),
@@ -236,6 +239,8 @@ export async function decodeIndexSegment(blob, password, opts) {
     segID: 0,
     C: hdr.C,
     dataCipherLen: hdr.C,
+    version: hdr.version,
+    blockSize: params.blockSize,
   };
   return info;
 }
@@ -264,6 +269,7 @@ export async function verifyDataSegment(blob, indexInfo) {
     bfOffBits: hdr.bfOffBits,
     material: hdr.material,
     C: hdr.C,
+    blockSize: hdr.blockSize,
   };
 }
 
@@ -271,6 +277,7 @@ export async function verifyDataSegment(blob, indexInfo) {
 
 function buildSegmentMap(indexInfo, dataSegments) {
   const all = [];
+  const blockSize = indexInfo.blockSize ?? BLOCK_SIZE;
   if (indexInfo.dataInIndex > 0) {
     all.push({
       segID: 0,
@@ -280,6 +287,7 @@ function buildSegmentMap(indexInfo, dataSegments) {
       blob: indexInfo.blob,
       material: indexInfo.material,
       C: indexInfo.dataCipherLen,
+      blockSize,
     });
   }
   const sorted = [...dataSegments].sort((a, b) => a.segID - b.segID);
@@ -296,6 +304,7 @@ function buildSegmentMap(indexInfo, dataSegments) {
       blob: s.blob,
       material: s.material,
       C: s.C,
+      blockSize: s.blockSize ?? blockSize,
     });
     cum += s.dataSize;
     expect++;
@@ -356,12 +365,14 @@ function missingMessage(indexInfo, plan) {
 async function decryptLocal(seg, key, start, len) {
   const out = new Uint8Array(len);
   if (len <= 0) return out;
-  const firstBlock = Math.floor(start / BLOCK_SIZE);
-  const lastBlock = Math.floor((start + len - 1) / BLOCK_SIZE);
+  const blockSize = seg.blockSize ?? BLOCK_SIZE;
+  const blockCipher = blockSize + 16;
+  const firstBlock = Math.floor(start / blockSize);
+  const lastBlock = Math.floor((start + len - 1) / blockSize);
   for (let j = firstBlock; j <= lastBlock; j++) {
-    const blockCipherOff = j * BLOCK_CIPHER; // 相对 bfOffBits
+    const blockCipherOff = j * blockCipher; // 相对 bfOffBits
     const remaining = seg.C - blockCipherOff;
-    const cipherLen = Math.min(BLOCK_CIPHER, remaining);
+    const cipherLen = Math.min(blockCipher, remaining);
     if (cipherLen < 16)
       throw new Error(
         "E_BLOCK: 数据块缺失或不完整 segID=" + seg.segID + " 块=" + j,
@@ -376,7 +387,7 @@ async function decryptLocal(seg, key, start, len) {
         "E_BLOCK: 数据块认证失败 segID=" + seg.segID + " 块=" + j,
       );
     }
-    const blockPlainStart = j * BLOCK_SIZE;
+    const blockPlainStart = j * blockSize;
     const localStart = Math.max(start, blockPlainStart);
     const localEnd = Math.min(start + len, blockPlainStart + plain.length);
     if (localEnd <= localStart) continue;

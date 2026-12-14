@@ -117,7 +117,7 @@
 
 <script setup>
 import { ref, reactive, computed, watch, nextTick } from "vue";
-import { fmt, deriveEncKeyGcm } from "../lib/f2p-core.js";
+import { fmt } from "../lib/f2p-core.js";
 import {
   quickDetect, decodeContainer, readF2P6Header,
   decodeIndexSegment, verifyDataSegment, extractFileData
@@ -127,7 +127,6 @@ import {
   decodeIndexSegment as decodeIndexSegment7,
   planAvailability,
 } from "../lib/coders/f2p7-decode.js";
-import { VERSION_PARAMS } from "../lib/coders/f2p7-const.js";
 import {
   sendToSW, waitForSw, triggerDownload, toast
 } from "../lib/sw-client.js";
@@ -271,16 +270,11 @@ async function submitDecode() {
     // F2P7：先按 54 字节头识别（bfType=BM 且 bfReserved1=0x0721）
     const f2p7 = await detectF2P7Index();
     if (f2p7) {
-      const key = await deriveEncKeyGcm(
-        pwd,
-        f2p7.material,
-        VERSION_PARAMS[f2p7.version].iter,
-        true,
-      );
+      // KDF 只算一次：解表时把 key 设为可导出，直接导给 SW 用
+      const indexInfo = await decodeIndexSegment7(f2p7.blob, pwd, { extractable: true });
       const keyRaw = Array.from(
-        new Uint8Array(await crypto.subtle.exportKey("raw", key)),
+        new Uint8Array(await crypto.subtle.exportKey("raw", indexInfo.key)),
       );
-      const indexInfo = await decodeIndexSegment7(f2p7.blob, pwd);
       const plan = planAvailability(indexInfo, f2p7.dataSegments);
       decodeResult.value = {
         type: "f2p7",

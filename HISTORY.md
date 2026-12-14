@@ -27,6 +27,14 @@
 - v0 保持旧布局（flags + pathLen，不压缩），解码端按版本分派
 - SPEC §4/§5/§8/§12/§15、DRAFT §2.2/§2.3/§2.4 同步
 
+### v1 块大小改 1 MiB + 解码省一次 KDF
+
+- `VERSION_PARAMS.blockSize` 真正生效：v1 块 512 KiB → 1 MiB，数据 tag 密度 0.0031% → 0.0015%（64 MiB 从 2048 B 降到 1024 B）；v0 保持 512 KiB
+- `dataCipherLen` / `plainForCipherBudget` / `writeDataBlocks` / `decryptLocal` / `decodeHeader` 全部按版本取 blockSize
+- `decodeHeader` 返回 `blockSize`，`decodeIndexSegment` 返回 `blockSize` 与 `version`，SW 重建 indexInfo 时带上
+- 解码不再重复跑 KDF：`decodeIndexSegment(..., { extractable: true })` 的 key 直接导给 SW，省一次 116 ms PBKDF2
+- SPEC §2/§7/§8/§10/§12/§13/§14、DRAFT、README、代码注释同步
+
 ## 2026-12-14
 
 ### 像素区几何改为正方形

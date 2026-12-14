@@ -106,7 +106,7 @@ v0 的 entry 在 `size` 前多一个 `[varint flags]`（恒 0），并在路径�
 按「值不值得做」排序。
 
 **1. 块级认证（必做）**
-每 512 KiB 一块 AES-GCM。实测 GCM 与 CTR 同速（0.95–1.09×），而单独算一遍 CRC32C 要多 42 ms / 64 MB。认证顺手替掉了逐文件校验和，也把失败定位细化到块。
+每块 AES-GCM（v0 512 KiB，v1 1 MiB）。实测 GCM 与 CTR 同速（0.95–1.09×），而单独算一遍 CRC32C 要多 42 ms / 64 MB。认证顺手替掉了逐文件校验和，也把失败定位细化到块。
 
 **2. 重名策略（必做）**
 条目允许重名，`addFiles` 不再按 `name + size` 去重（那个判断会把同尺寸不同内容的文件误删）。解码端按 `path` 判重，冲突加序号并在列表里标出来。
@@ -179,7 +179,7 @@ key = PBKDF2(用户输入, 索引卷 salt, iter)
 
 - 32-bit BGRA，行步长 `w×4`，数据连续直写像素区，零拷贝
 - 数据级分卷：全局字节流按目标 BMP 大小切卷
-- 派生一次密钥，各卷独立 salt 作 nonce 前缀，按 512 KiB 分块 GCM
+- 派生一次密钥，各卷独立 salt 作 nonce 前缀，按块大小（v0 512 KiB / v1 1 MiB）分块 GCM
 - 每卷 `magic` 明文，`batchId` 做同批判定
 
 ### 5.2 文件布局
@@ -246,9 +246,9 @@ off  size  field             内容
 
 分配原则：`biSizeImage` 放 `batchId`（Skia 不读它）；`biXPelsPerMeter` / `biYPelsPerMeter` 相邻，放连续的 8 字节 `material`；`biClrImportant` 在 `BI_RGB` 下无意义，放 `segID`。
 
-`dataLen` 不必存：密文长度可以从实际字节数减 `bfOffBits` 得到，`n = ceil(C / 524304)`、`dataLen = C − 16n`。
+`dataLen` 不必存：密文长度可以从实际字节数减 `bfOffBits` 得到，`n = ceil(C / (blockSize + 16))`、`dataLen = C − 16n`。
 
-`iter` 也不存：它与块大小一样属于该版本固定参数，由 `bfReserved2` 的版本号确定。版本 `0x0000` 与 `0x0001` 都是 `iter = 853793`（`0x0D0721`）、512 KiB 块，差别只在条目布局。
+`iter` 也不存：它与块大小一样属于该版本固定参数，由 `bfReserved2` 的版本号确定。版本 `0x0000` 与 `0x0001` 都是 `iter = 853793`（`0x0D0721`）；块大小 v0 512 KiB、v1 1 MiB；差别还有条目布局与表压缩。
 
 `biClrUsed` 保持 0。Skia 会把它读成 `numColors`，非 0 就意味着存在颜色表，是异常形态。
 

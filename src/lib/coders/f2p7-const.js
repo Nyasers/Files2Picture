@@ -9,10 +9,10 @@ export const F2P7_MARK = 0x0721;
 /** 当前写出的版本号，落在 BMP 头 bfReserved2（offset 8，u16 小端） */
 export const F2P7_VERSION = 0x0001;
 
-/** 单块明文上限 512 KiB */
+/** 单块明文上限（v0 值；v1 为 1 MiB，按版本查 VERSION_PARAMS） */
 export const BLOCK_SIZE = 524288;
 
-/** 单块密文长 = BLOCK_SIZE + 16（GCM tag） */
+/** 单块密文长 = BLOCK_SIZE + 16（GCM tag，v0 值） */
 export const BLOCK_CIPHER = 524304;
 
 /** 54 字节标准 BMP 头 */
@@ -63,8 +63,8 @@ export async function inflateRaw(bytes, maxBytes) {
 
 /**
  * 版本 → 固定参数。iter、块大小、条目布局与表是否压缩都由版本号唯一确定，不存文件。
- *   0x0000：条目 [flags][size][pathLen][path]，表不压缩
- *   0x0001：条目 [size][path][0x00]（NUL 终止），表 deflate-raw 压缩
+ *   0x0000：块 512 KiB，条目 [flags][size][pathLen][path]，表不压缩
+ *   0x0001：块 1 MiB，条目 [size][path][0x00]（NUL 终止），表 deflate-raw 压缩
  */
 export const VERSION_PARAMS = {
   0x0000: {
@@ -76,7 +76,7 @@ export const VERSION_PARAMS = {
   },
   0x0001: {
     iter: 853793,
-    blockSize: 524288,
+    blockSize: 1048576,
     entryFlags: false,
     pathLen: false,
     tableCompressed: true,

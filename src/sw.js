@@ -1335,7 +1335,7 @@ async function handleF2P7DecodePrepare(event, msg) {
 
 /**
  * F2P7 解码流式响应 — 被 /file/<hash>/<filename> 调用。
- * 按 512 KiB 块循环 extractFileDataRange7 流式输出。
+ * 按版本块大小（v0 512 KiB / v1 1 MiB）循环 extractFileDataRange7 流式输出。
  */
 async function serveF2P7DecodeStream(id, idx) {
   const group = pendingF2P7DecodeGroups.get(id);
@@ -1363,6 +1363,8 @@ async function serveF2P7DecodeStream(id, idx) {
     C: ih.C,
     dataCipherLen: ih.C,
     blob: group.indexBlob,
+    version: ih.version,
+    blockSize: ih.blockSize,
   };
 
   // 各数据卷：读头并比对 batchId，重建 { segID, dataSize, bfOffBits, material, C, blob }
