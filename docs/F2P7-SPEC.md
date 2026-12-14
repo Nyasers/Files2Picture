@@ -29,7 +29,7 @@ off  size  field             内容
   0     2  bfType            "BM"
   2     4  bfSize            54 + 表密文长 + 4wh，不含尾巴
   6     2  bfReserved1       0x0721，格式标识
-  8     2  bfReserved2       版本号，当前 0x0000
+  8     2  bfReserved2       版本号，当前 0x0001
  10     4  bfOffBits         54 + 表密文长
  14     4  biSize            40
  18     4  biWidth           w
@@ -44,7 +44,7 @@ off  size  field             内容
  50     4  biClrImportant    segID
 ```
 
-格式识别：`bfType == "BM"` 且 `bfReserved1 == 0x0721`。版本由 `bfReserved2` 承担，当前 0x0000。
+格式识别：`bfType == "BM"` 且 `bfReserved1 == 0x0721`。版本由 `bfReserved2` 承担，当前 0x0001。
 
 `bfSize` 声明到像素区结束，尾巴不计入。它是给图片查看器的：按它读能拿到一张完整的 `4wh` 图像。我们自己的解码端不用它，用实际字节数。
 
@@ -57,7 +57,7 @@ off  size  field             内容
 - `biClrUsed` 保持 0：解码器会读它（Skia 读成 `numColors`），非 0 就意味着存在颜色表，是异常形态。
 - `biHeight` 取正值（底行优先）。像素区是密文，呈什么样都是噪声，行序对可观察结果零影响；取正值只是因为它是 BMP 最古老也最兼容的写法。
 
-`iter` 不存。它跟块大小一样属于「该版本固定参数」，由 `bfReserved2` 里的版本号唯一确定：版本 0 对应 `iter = 853793`（`0x0D0721`）、块大小 512 KiB。将来要提强度就升版本，解码端查表得参。
+`iter` 不存。它跟块大小一样属于「该版本固定参数」，由 `bfReserved2` 里的版本号唯一确定：版本 `0x0000` 与 `0x0001` 都是 `iter = 853793`（`0x0D0721`）、块大小 512 KiB，差别只在条目布局（第 5 节）。编码端写出当前版本 `0x0001`，解码端两个版本都认。将来要提强度就开新版本，解码端查表得参。
 
 `dataLen` 不存。它是可推的：密文总长 `C = 实际字节数 − bfOffBits` 直接可得，块数 `n = ceil(C / 524304)`（每块比明文多 16 字节 tag），`dataLen = C − 16n`。两步解出，没有歧义。
 
@@ -83,9 +83,18 @@ fileTable = [varint fileCount] entry*[fileCount]
 
 ## 5. 条目
 
+v1（当前，`0x0001`）：
+
 ```
-[varint flags]    目前恒为 0，保留给后续可选字段
 [varint size]     原始字节数，真 64 位
+[varint pathLen][path UTF-8]
+```
+
+v0（旧版，`0x0000`）：
+
+```
+[varint flags]    恒为 0，已废弃
+[varint size]
 [varint pathLen][path UTF-8]
 ```
 
@@ -94,7 +103,11 @@ fileTable = [varint fileCount] entry*[fileCount]
 - 允许重名，解码端按 `path` 判重后加序号
 - 不存校验和（完整性由块级认证承担）、不存时间戳、不存权限位、不存压缩标记
 
-`flags` 不为压缩或任何具体能力预留。它只服务一件事：将来新增可选字段时占一个新 bit，让旧解码器能识别并拒绝未知位，而不是改格式标识。现在它恒为 0。
+v0 的 `flags` 从未承载任何语义（不预留任何能力位），v1 直接删掉，条目少 1 字节。扩展只走版本号：`bfReserved2` 是 16 位，空间足够，解码端按版本查表决定条目布局。
+
+解码端按版本分派：v0 读 `flags`，非 0 报 `E_FLAGS`；v1 从 `size` 开始。
+
+条目数上限 `MAX_FILE_COUNT = 1,000,000`，编解码共用：编码端超限直接报错，解码端拒绝更大的 `fileCount`（防畸形表拖死解析）。
 
 解码端对 `path` 的校验：拒绝 `/` `\`、`..`、盘符、控制字符 `0x00–0x1F`、Windows 保留名（`CON` `PRN` `AUX` `NUL` `COM1-9` `LPT1-9`）、长度超过 255 字节。命中即拒绝该条并记录。
 
@@ -180,7 +193,7 @@ dataInIndex = min(indexCap, 文件数据总量)
 
 不做索引冗余：文件表只存于索引卷。索引卷丢了，即使数据卷齐全也无法还原文件名与边界，只能报 `E_MISSING`。冗余会把表乘以卷数，1 万条目 10 卷就是 2.6 MB，换一个低频故障不值得。
 
-不写总卷数。完整性由数据量判定：各卷推出来的 `dataLen` 之和等于表内文件总量才算齐。卷号连续性可作辅助判断，但缺口落在最大卷号之后时看不出来，那种情况仍由总量不符报出。
+不写总卷数。完整性由连续覆盖长度判定：从索引卷数据段起，按 `segID = 1, 2, …` 连续累加各数据卷的 `dataLen`，得到的 `coverageEnd` 等于表内文件总量才算齐。卷号出现缺口时，缺口之后的卷无法定位，不参与累加；缺末尾卷表现为 `coverageEnd` 小于总量。两种情况都报 `E_MISSING`，前者附带缺失卷号。
 
 ## 9. 编码流程
 
@@ -202,7 +215,7 @@ dataInIndex = min(indexCap, 文件数据总量)
 
 ```
 1. 读 54 字节 BMP 头
-   校验 bfType == "BM"、bfReserved1 == 0x0721、bfReserved2 == 0x0000
+   校验 bfType == "BM"、bfReserved1 == 0x0721、bfReserved2 在版本表内（0x0000 / 0x0001）
    校验 biBitCount == 32、biCompression == 0
    取 bfOffBits、w、h、segID、batchId、material
    校验 bfOffBits ≥ 54 且 ≤ 实际字节数
@@ -212,12 +225,12 @@ dataInIndex = min(indexCap, 文件数据总量)
    认证失败即密码错误
 4. 解表：读 fileCount，逐条解析，结束位置必须等于明文末尾
 5. 按 size 累加得每个文件的全局偏移与文件数据总量
-6. 校验各卷 dataLen 之和等于该总量，不足即缺卷
+6. 按 `segID` 连续累加得 `coverageEnd`，与表内文件总量比对，不足即缺卷
 7. 数据块按偏移与 524288 切分，逐块解密并验 tag
 8. 按全局偏移切分文件
 ```
 
-多卷时先比对 `batchId`，再逐卷解块。缺卷时按已有卷报告可还原的文件。
+多卷时先比对 `batchId`，再逐卷解块。缺卷时按已有卷报告可还原的文件：条目区间完整落在 `coverageEnd` 内的可用，其余标为缺失（`planAvailability`）。`decodeAll` 默认遇缺卷报 `E_MISSING`，`ignoreMissing: true` 时跳过缺失条目继续解其余，`files[i]` 以 `missing: true`、`data: null` 占位，与 `entries` 保持一一对应。界面把缺失条目标「缺卷」并禁用下载。
 
 ## 11. 错误
 
@@ -225,13 +238,13 @@ dataInIndex = min(indexCap, 文件数据总量)
 |---|---|
 | `E_BMP` | `bfType` 不是 `BM`、`bfReserved1` 不是 `0x0721`、`bfReserved2` 不认识、非 32-bit、`biCompression` 非 0、`bfOffBits < 54`、`bfOffBits > 实际字节数` |
 | `E_GEOM` | `w` 或 `h` 使 `4wh` 超出 `C`，或 `h` 超出 1–65535 |
-| `E_FLAGS` | 条目 `flags` 出现未知位 |
+| `E_FLAGS` | 仅 v0：条目 `flags` 出现未知位 |
 | `E_KEY` | 文件表块认证失败 |
 | `E_BATCH` | 分卷 `batchId` 不一致 |
 | `E_TABLE` | 表越界、条目数不符、结束位置不等于明文末尾 |
 | `E_BLOCK` | 数据块 tag 失败，报 segID 与块号 |
 | `E_PATH` | 条目路径未通过校验 |
-| `E_MISSING` | 各卷推出的 `dataLen` 之和小于表内文件总量 |
+| `E_MISSING` | 数据卷缺号（报缺失卷号），或连续覆盖长度小于表内文件总量（报已有/需要字节数） |
 
 ## 12. 开销
 
@@ -240,7 +253,7 @@ dataInIndex = min(indexCap, 文件数据总量)
 | BMP 头 | 54 / 卷 |
 | 文件表块 tag | 16 |
 | 数据块 tag | 16 / 512 KiB = 0.0031% |
-| 每条目 | 2 + size 的 varint + pathLen |
+| 每条目 | 1 + size 的 varint + pathLen（v0 多 1 字节 flags） |
 | 填充 | 0 |
 
 64 MB 单文件：固定开销约 4.1 KiB，全是块 tag。
@@ -255,7 +268,7 @@ dataInIndex = min(indexCap, 文件数据总量)
 | 元数据位置 | 像素区内 | `bfOffBits` 之前 |
 | 元数据长度来源 | 解析推算 | `bfOffBits` |
 | 字段宽度 | 定长，`dataLen` 只装 32 位 | varint，真 64 位 |
-| 扩展方式 | 改版本 | 加 `flags` 位 |
+| 扩展方式 | 改版本 | 改版本（v0 曾留 `flags`，v1 已删） |
 | 完整性 | 无，篡改静默产出垃圾 | 每 512 KiB 一块 GCM 认证 |
 | 失败定位 | 无 | 卷号 + 块号 |
 | 像素区尾部 | 尾巴承载数据，`bfSize` 之外 | 尾巴承载密文，`bfSize` 之外 |
@@ -274,6 +287,7 @@ dataInIndex = min(indexCap, 文件数据总量)
 | CRC32C 单表（JS） | 129.4 | 494 |
 | CRC32C slicing-8（JS） | 42.1 | 1518 |
 | SHA-256（原生） | 55.1 | 1161 |
+| PBKDF2-SHA256 853793 次（Chrome，await） | 116 | 期间 rAF 最大帧间隔 7 ms，不阻塞 UI |
 
 结论：GCM 与 CTR 同速（0.95–1.09×），而单独算一遍 CRC32C 要多 42 ms。块级认证比「CTR 加逐文件 CRC」便宜一个数量级。
 

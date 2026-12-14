@@ -102,10 +102,11 @@
               :key="i"
               class="file-item result-item"
             >
-              <input type="checkbox" v-model="selected[i]" :true-value="true" :false-value="false" />
+              <input type="checkbox" v-model="selected[i]" :true-value="true" :false-value="false" :disabled="!isAvailable(i)" />
               <span class="col-name">{{ entry.name }}</span>
+              <span v-if="!isAvailable(i)" class="detect-badge miss" title="缺少数据卷，无法还原">缺卷</span>
               <span class="col-size">{{ fmt(entry.size) }}</span>
-              <button class="btn-dl" @click="downloadFile(i)">下载</button>
+              <button class="btn-dl" @click="downloadFile(i)" :disabled="!isAvailable(i)">下载</button>
             </div>
           </div>
         </div>
@@ -123,7 +124,8 @@ import {
 } from "../lib/f2p-decode.js";
 import {
   decodeHeader as decodeHeader7,
-  decodeIndexSegment as decodeIndexSegment7
+  decodeIndexSegment as decodeIndexSegment7,
+  planAvailability,
 } from "../lib/coders/f2p7-decode.js";
 import { VERSION_PARAMS } from "../lib/coders/f2p7-const.js";
 import {
@@ -153,17 +155,26 @@ const totalExtractSize = computed(() => {
 });
 
 const selectedCount = computed(() => {
-  return Object.values(selected).filter(Boolean).length;
+  return Object.entries(selected).filter(([k, v]) => v && isAvailable(parseInt(k))).length;
 });
 
 const selectedSize = computed(() => {
   if (!decodeResult.value) return 0;
-  return decodeResult.value.entries.reduce((s, e, i) => selected[i] ? s + e.size : s, 0);
+  return decodeResult.value.entries.reduce(
+    (s, e, i) => (selected[i] && isAvailable(i) ? s + e.size : s),
+    0,
+  );
+});
+
+const availableCount = computed(() => {
+  const r = decodeResult.value;
+  if (!r) return 0;
+  return r.entries.reduce((n, _, i) => n + (isAvailable(i) ? 1 : 0), 0);
 });
 
 const allSelected = computed(() => {
   if (!decodeResult.value) return false;
-  return decodeResult.value.entries.length > 0 && selectedCount.value === decodeResult.value.entries.length;
+  return availableCount.value > 0 && selectedCount.value === availableCount.value;
 });
 
 const detectSummary = computed(() => {
@@ -242,7 +253,7 @@ function toggleAll() {
   if (!decodeResult.value) return;
   const all = allSelected.value;
   decodeResult.value.entries.forEach((_, i) => {
-    selected[i] = !all;
+    selected[i] = all ? false : isAvailable(i);
   });
 }
 
@@ -270,6 +281,7 @@ async function submitDecode() {
         new Uint8Array(await crypto.subtle.exportKey("raw", key)),
       );
       const indexInfo = await decodeIndexSegment7(f2p7.blob, pwd);
+      const plan = planAvailability(indexInfo, f2p7.dataSegments);
       decodeResult.value = {
         type: "f2p7",
         entries: indexInfo.entries,
@@ -277,9 +289,14 @@ async function submitDecode() {
         keyRaw,
         indexBlob: f2p7.blob,
         dataSegments: f2p7.dataSegments,
+        plan,
       };
       initSelected();
-      toast("F2P7 解码完成，共 " + indexInfo.entries.length + " 个文件");
+      const blocked = plan.available.filter((a) => !a).length;
+      toast(
+        "F2P7 解码完成，共 " + indexInfo.entries.length + " 个文件" +
+          (blocked ? "（缺卷，可还原 " + (indexInfo.entries.length - blocked) + " 个）" : ""),
+      );
       return;
     }
 
@@ -354,16 +371,24 @@ async function submitDecode() {
   }
 }
 
+function isAvailable(i) {
+  const r = decodeResult.value;
+  if (!r) return false;
+  if (r.type !== "f2p7" || !r.plan) return true;
+  return !!r.plan.available[i];
+}
+
 function initSelected() {
   for (const key of Object.keys(selected)) delete selected[key];
   if (decodeResult.value) {
-    decodeResult.value.entries.forEach((_, i) => { selected[i] = true; });
+    decodeResult.value.entries.forEach((_, i) => { selected[i] = isAvailable(i); });
   }
 }
 
 // 下载
 async function downloadFile(idx) {
   if (!decodeResult.value) return;
+  if (!isAvailable(idx)) { toast("缺少数据卷，该文件无法还原"); return; }
   const ent = decodeResult.value.entries[idx];
   try {
     if (decodeResult.value.type === "f2p7") {
@@ -397,7 +422,7 @@ async function downloadFile(idx) {
 async function batchDownload() {
   if (!decodeResult.value) return;
   const indices = Object.entries(selected)
-    .filter(([, v]) => v)
+    .filter(([k, v]) => v && isAvailable(parseInt(k)))
     .map(([k]) => parseInt(k));
   if (!indices.length) { toast("请选择文件"); return; }
 
@@ -449,10 +474,18 @@ async function detectF2P7Index() {
       continue; // 非 F2P7 BMP，跳过
     }
     if (h.segID === 0) {
+      if (indexBlob) throw new Error("出现多个索引卷");
       indexBlob = e.blob;
       indexHeader = h;
     } else {
-      dataSegments.push({ segID: h.segID, blob: e.blob });
+      dataSegments.push({
+        segID: h.segID,
+        blob: e.blob,
+        dataSize: h.dataLen,
+        bfOffBits: h.bfOffBits,
+        material: h.material,
+        C: h.C,
+      });
     }
   }
   if (!indexBlob) return null;
