@@ -5,7 +5,7 @@
 ## 特性
 
 - **分卷编码** 索引分卷包含文件条目 + 部分数据，数据分卷只有数据，多 BMP 无缝拼接
-- **加密打包** AES-256-GCM 分块认证（512 KiB 一块），PBKDF2 密钥派生，密码错误由认证标签暴露
+- **加密打包** AES-256-GCM 分块认证（v0 512 KiB / v1 1 MiB 一块），PBKDF2 密钥派生，密码错误由认证标签暴露
 - **表压缩** 文件表整表 deflate-raw（v1），1 万条目的表密文从 130–190 KB 降到 23–24 KB
 - **超大文件支持** 单文件上限 2⁵³ − 1，文件数上限 1,000,000（编解码同值），总 payload 不限
 - **BGRA 原生编码** 数据字节按像素的 BGRA 顺序直接写入，零通道映射开销
@@ -48,11 +48,11 @@ BMP 规格：**32-bit BI_RGB**，行步长 = 宽度 × 4。元数据全部收在
 两段互不相干的密文：
 
 - 文件表 `[54, bfOffBits)` 整段一次 GCM，nonce 序号固定 `0xFFFFFFFF`
-- 数据段从 `bfOffBits` 起，每 512 KiB 一块，每块尾随 16 字节 tag，块 `j` 偏移 `bfOffBits + j × 524304`
+- 数据段从 `bfOffBits` 起，每块 `blockSize`（v0 512 KiB，v1 1 MiB），每块尾随 16 字节 tag，块 `j` 偏移 `bfOffBits + j × (blockSize + 16)`
 
 `nonce(12) = material[0..8] || u32BE(序号)`，key 由索引卷的 `material` 派生一次、全批共用。
 
-`dataLen` 不占字段，由实际文件长度与 `bfSize` 推出：`n = ceil(C / 524304)`、`dataLen = C − 16n`。
+`dataLen` 不占字段，由实际文件长度与 `bfSize` 推出：`n = ceil(C / (blockSize + 16))`、`dataLen = C − 16n`。
 
 完整规格、参数表与实测数据见 [`docs/F2P7-SPEC.md`](docs/F2P7-SPEC.md)。
 
@@ -114,7 +114,7 @@ SW 不缓存完整文件，逐 chunk 读写，内存占用稳定在 `chunkSize �
 
 ### 编码流
 
-编码使用 `precomputeSegments` 预计算分卷布局，然后通过 `encodeSegmentsSequentially` 顺序协调器逐个编码。每个分卷通过 `ReadableStream` 推送 BMP 头部 + 像素行 + 尾巴；数据段按 512 KiB 一块做 AES-GCM，块之间彼此独立，读文件时按 `chunkCap` 分块以减少内存峰值。
+编码使用 `precomputeSegments` 预计算分卷布局，然后通过 `encodeSegmentsSequentially` 顺序协调器逐个编码。每个分卷通过 `ReadableStream` 推送 BMP 头部 + 像素行 + 尾巴；数据段按版本块大小（v0 512 KiB / v1 1 MiB）一块做 AES-GCM，块之间彼此独立，读文件时按 `chunkCap` 分块以减少内存峰值。
 
 ## 源文件结构
 
@@ -181,7 +181,7 @@ npm run dev      # 开发 → http://localhost:3000
 
 ## 分块大小
 
-顶部栏可调，编解码共用。它决定的是**读文件的粒度**，加密块固定 512 KiB，两者无关。大块（4 MB+）适合高性能设备，小块兼容低端设备，实际取值会被设备能力上限截断。选择值自动持久化到 localStorage。
+顶部栏可调，编解码共用。它决定的是**读文件的粒度**，加密块固定为版本参数（v1 1 MiB），两者无关。大块（4 MB+）适合高性能设备，小块兼容低端设备，实际取值会被设备能力上限截断。选择值自动持久化到 localStorage。
 
 ## 构建
 

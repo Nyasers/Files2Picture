@@ -5,8 +5,8 @@
 //  文件 = [54B BMP 头][文件表密文（整段一次 GCM）][像素区 4wh][尾巴]
 //
 //  · 表段：偏移 54 起，长 bfOffBits − 54，整段一次 GCM，nonce 序号固定
-//          0xFFFFFFFF，长度不受 512 KiB 约束。
-//  · 数据段：bfOffBits 起，每 512 KiB 一块，块序号 0..n−1，nonce 序号域独立。
+//          0xFFFFFFFF，长度不受块大小约束。
+//  · 数据段：bfOffBits 起，每块 blockSize（v0 512 KiB / v1 1 MiB），块序号 0..n−1，nonce 序号域独立。
 //  · 零拷贝写入器：先放 54 字节头，之后密文字节直接 set 进输出块并 push，
 //    像素区之后若还有尾巴则继续写，不截断。
 // ═══════════════════════════════════════════════
@@ -93,23 +93,23 @@ function randomU32() {
 // ── 数据量 ↔ 密文长 ─────────────────────────────
 
 /**
- * 一段明文数据（dataLen 字节）被切成 512 KiB 块做 GCM 后的密文总长。
- *   每块 +16 字节 tag，块数 = ceil(dataLen / BLOCK_SIZE)。
+ * 一段明文数据（dataLen 字节）按 blockSize 切块做 GCM 后的密文总长。
+ *   每块 +16 字节 tag，块数 = ceil(dataLen / blockSize)。
  */
-export function dataCipherLen(dataLen) {
+export function dataCipherLen(dataLen, blockSize = BLOCK_SIZE) {
   // 数据段最少一块：dataLen=0 时也输出一个空明文块，密文 = 16 字节 tag
   if (dataLen <= 0) return 16;
-  return dataLen + 16 * Math.ceil(dataLen / BLOCK_SIZE);
+  return dataLen + 16 * Math.ceil(dataLen / blockSize);
 }
 
 /** 给定密文预算 budget，能承载的最大明文数据量 */
-export function plainForCipherBudget(budget) {
+export function plainForCipherBudget(budget, blockSize = BLOCK_SIZE) {
   if (budget < 16) return 0; // 装不下任何一个数据块（最小 16 字节 tag）
   let lo = 0;
   let hi = budget; // 明文不会超过预算
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    if (dataCipherLen(mid) <= budget) lo = mid;
+    if (dataCipherLen(mid, blockSize) <= budget) lo = mid;
     else hi = mid - 1;
   }
   return lo;
@@ -300,9 +300,10 @@ export async function precomputeSegments(files, targetBmpSize, version = F2P7_VE
   const tableCipherLen = fileTable.length + 16;
   const fileTotalData = files.reduce((s, f) => s + f.size, 0);
   const fixed = BMP_HEADER_SIZE + tableCipherLen;
+  const blockSize = VERSION_PARAMS[version].blockSize;
 
   function finishSegment(seg) {
-    const C = dataCipherLen(seg.dataSize);
+    const C = dataCipherLen(seg.dataSize, blockSize);
     const geo = chooseGeometry(C);
     const bfOffBits = seg.isIndex ? fixed : BMP_HEADER_SIZE;
     // C >= 16 恒成立，像素区 4wh 写入 bfSize
@@ -341,10 +342,10 @@ export async function precomputeSegments(files, targetBmpSize, version = F2P7_VE
   }
 
   const indexDataBudget = T - fixed; // 索引卷数据段的密文预算
-  let dataInIndex = Math.min(plainForCipherBudget(indexDataBudget), fileTotalData);
+  let dataInIndex = Math.min(plainForCipherBudget(indexDataBudget, blockSize), fileTotalData);
 
   const dataVolBudget = T - BMP_HEADER_SIZE; // 数据卷数据段密文预算
-  const dataVolCapacity = plainForCipherBudget(dataVolBudget);
+  const dataVolCapacity = plainForCipherBudget(dataVolBudget, blockSize);
   const remaining = fileTotalData - dataInIndex;
   if (remaining > 0 && dataVolCapacity <= 0) {
     throw new Error("目标分卷太小，无法承载数据卷");
@@ -430,7 +431,10 @@ export async function encodeIndexSegment(seg, job, push, closeStream, opts) {
   opts?.onProgress?.(0.05);
 
   // 数据段：块序号从 0 起
-  await writeDataBlocks(sink, files, starts, seg, key, material, opts, 0.05, 0.95);
+  await writeDataBlocks(
+    sink, files, starts, seg, key, material, opts, 0.05, 0.95,
+    VERSION_PARAMS[version].blockSize,
+  );
 
   sink.finish();
   closeStream?.();
@@ -470,7 +474,10 @@ export async function encodeDataSegment(seg, job, push, closeStream, opts) {
   });
   const sink = createBmp7Sink(header, push, job.chunkCap);
 
-  await writeDataBlocks(sink, files, starts, seg, job.key, material, opts, 0, 1);
+  await writeDataBlocks(
+    sink, files, starts, seg, job.key, material, opts, 0, 1,
+    VERSION_PARAMS[version].blockSize,
+  );
 
   sink.finish();
   closeStream?.();
@@ -478,7 +485,9 @@ export async function encodeDataSegment(seg, job, push, closeStream, opts) {
 }
 
 /** 逐块加密并写入一段文件数据（段内块序号从 0 起） */
-async function writeDataBlocks(sink, files, starts, seg, key, material, opts, progLo, progSpan) {
+async function writeDataBlocks(
+  sink, files, starts, seg, key, material, opts, progLo, progSpan, blockSize = BLOCK_SIZE,
+) {
   const total = seg.dataSize;
   if (total <= 0) {
     // 数据段最少一块：dataLen=0 也写一个空明文块（密文即 16 字节 tag）
@@ -491,7 +500,7 @@ async function writeDataBlocks(sink, files, starts, seg, key, material, opts, pr
   let block = 0;
   while (off < total) {
     if (opts?.isCancelled?.()) return;
-    const take = Math.min(BLOCK_SIZE, total - off);
+    const take = Math.min(blockSize, total - off);
     const data = await readGlobalData(files, starts, seg.dataOffset + off, take);
     if (data.length < take) throw new Error("读取文件数据不足 @" + off);
     const cipher = await aesGcmEncrypt(data, key, material, block);

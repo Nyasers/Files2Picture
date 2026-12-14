@@ -449,6 +449,21 @@ test("未知版本号报 E_BMP", async () => {
   await assert.rejects(() => decodeHeader(b), /E_BMP/);
 });
 
+test("v1 块大小 1 MiB：数据 tag 按 1 MiB 一块计；v0 仍 512 KiB", async () => {
+  const data = rnd(2 * 1024 * 1024 + 1, 33);
+  const r = await encodeAll([mkFile("b.bin", data)], "pw", 0);
+  const h = await decodeHeader(r.blobs[0]);
+  assert.equal(h.blockSize, 1048576);
+  assert.equal(h.C, data.length + 16 * 3, "2 MiB + 1 字节 = 3 块");
+  const d = await decodeAll(r.blobs, "pw");
+  assert.ok(eqBytes(d.files[0].data, data));
+
+  const r0 = await encodeAll([mkFile("b.bin", data)], "pw", 0, { version: 0 });
+  const h0 = await decodeHeader(r0.blobs[0]);
+  assert.equal(h0.blockSize, 524288);
+  assert.equal(h0.C, data.length + 16 * 5, "2 MiB + 1 字节 = 5 块");
+});
+
 // ── 附加：头部字段与 varint ─────────────────────
 
 test("BMP 头字段挪用符合规格", async () => {
