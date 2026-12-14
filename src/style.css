@@ -698,6 +698,11 @@ body {
   vertical-align: middle;
 }
 
+.detect-badge.miss {
+  color: var(--text-muted);
+  background: var(--border);
+}
+
 /* ═══ Decode Result ═══ */
 
 .decode-result {

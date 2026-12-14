@@ -22,7 +22,6 @@
           ref="imageInput"
           type="file"
           multiple
-          accept="image/bmp"
           class="file-input-hidden"
           @change="onFileInput"
         />
@@ -31,7 +30,7 @@
           <circle cx="8.5" cy="8.5" r="1.5"/>
           <polyline points="21 15 16 10 5 21"/>
         </svg>
-        <div class="drop-text">{{ images.length ? images.length + ' 张图片已选择' : '拖放 BMP 图片到此处' }}</div>
+        <div class="drop-text">{{ images.length ? images.length + ' 张图片已选择' : '拖放图片到此处' }}</div>
         <div class="drop-hint">{{ detectSummary }}</div>
       </div>
 
@@ -76,6 +75,7 @@
             <span class="col-name" :title="img.name">
               {{ img.name }}
               <span v-if="img.detected" class="detect-badge">{{ img.detected }}</span>
+              <span v-else-if="img.checked" class="detect-badge miss">未识别</span>
             </span>
             <span class="col-size">{{ fmt(img.size) }}</span>
             <button class="btn-remove" @click="removeImage(i)" title="移除">✕</button>
@@ -173,14 +173,14 @@ const detectSummary = computed(() => {
   return detected + " / " + total + " 个识别为 F2P 格式";
 });
 
-// 添加图片
+// 添加图片（不按后缀筛，格式一律看文件头）
 function addImages(newFiles) {
   const exist = new Set(images.value.map((i) => i.name + "|" + i.size));
   let added = 0;
   for (const f of newFiles) {
     const key = f.name + "|" + f.size;
     if (exist.has(key)) continue;
-    const entry = { id: nextId(), blob: f, name: f.name, size: f.size, detected: null };
+    const entry = { id: nextId(), blob: f, name: f.name, size: f.size, detected: null, checked: false };
     images.value.push(entry);
     exist.add(key);
     added++;
@@ -188,10 +188,19 @@ function addImages(newFiles) {
     // 异步检测（通过 id 找到响应式对象再赋值）
     quickDetect(f).then((d) => {
       const target = images.value.find(e => e.id === entry.id);
-      if (target) target.detected = d;
+      if (target) { target.detected = d; target.checked = true; }
     }).catch(() => {});
   }
   if (added) toast("已添加 " + added + " 张图片");
+}
+
+/** 检测尚未完成的文件补一次，避免拿 null 当结论 */
+async function ensureDetected() {
+  for (const e of images.value) {
+    if (e.checked) continue;
+    try { e.detected = await quickDetect(e.blob); } catch { e.detected = null; }
+    e.checked = true;
+  }
 }
 
 function removeImage(i) {
@@ -245,6 +254,9 @@ async function submitDecode() {
   const pwd = password.value;
 
   try {
+    // 检测是异步的，点提取时补齐，避免把「还没检测」当成「不是 F2P」
+    await ensureDetected();
+
     // F2P7：先按 54 字节头识别（bfType=BM 且 bfReserved1=0x0721）
     const f2p7 = await detectF2P7Index();
     if (f2p7) {
@@ -312,10 +324,13 @@ async function submitDecode() {
     }
 
     // 单 BMP 解码（F2P1-F2P5）
-    const hasNonF2P6 = images.value.some((e) => e.detected && !e.detected.includes("F2P6"));
-    if (!hasNonF2P6 || images.value.length !== 1) {
-      if (hasNonF2P6 && images.value.length > 1)
-        toast("混合了 F2P6 和非 F2P6 文件，无法解码");
+    const legacyOnly = images.value.some((e) => e.detected && !e.detected.includes("F2P6"));
+    if (!legacyOnly) {
+      toast("没有识别到 F2P 格式的图片");
+      return;
+    }
+    if (images.value.length !== 1) {
+      toast("混合了 F2P6 和非 F2P6 文件，无法解码");
       return;
     }
 
