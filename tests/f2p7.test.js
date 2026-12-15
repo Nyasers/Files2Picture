@@ -528,6 +528,13 @@ test("volumeFileName：单卷无编号，多卷按实际宽度对齐", () => {
   assert.equal(volumeFileName(1000, 255, 257), "F2P.rs.0ff.bmp");
 });
 
+test("volumeFileName：非纯数字 id（newJobId）也能给出稳定短 id", () => {
+  assert.equal(volumeFileName("mg2x-abc123", 0, 1), "F2P.mg2xabc1.bmp");
+  assert.equal(volumeFileName("mg2x-abc123", 2, 5), "F2P.mg2xabc1.2.bmp");
+  // 同一 id 的每一卷短 id 一致（不能变成当前时间）
+  assert.equal(volumeFileName("job-xyz_01", 0, 3), volumeFileName("job-xyz_01", 2, 3).replace(".2.", ".0."));
+});
+
 // ── 附加：头部字段与 varint ─────────────────────
 
 test("BMP 头字段挪用符合规格", async () => {

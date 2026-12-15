@@ -138,7 +138,7 @@ import {
   planAvailability,
 } from "../lib/coders/f2p7-decode.js";
 import {
-  sendToSW, waitForSw, triggerDownload, toast
+  sendToSW, waitForSw, triggerDownload, toast, newJobId
 } from "../lib/sw-client.js";
 import { chunkSize } from "../composables/useSettings.js";
 
@@ -208,6 +208,8 @@ const detectSummary = computed(() => {
 
 // 已检测出结果的张数（单独计数，避免每次检测回调都重算整张列表）
 const detectedCount = ref(0);
+// entry -> 在飞的检测 promise（避免 addImages 的异步回调与 ensureDetected 重复读同一文件）
+const detectTasks = new WeakMap();
 
 // 添加图片（不按后缀筛，格式一律看文件头）
 function addImages(newFiles) {
@@ -220,7 +222,10 @@ function addImages(newFiles) {
     const entry = reactive({ id: nextId(), blob: f, name: f.name, size: f.size, detected: null, checked: false });
     added.push(entry);
     exist.add(key);
-    quickDetect(f).then((d) => markDetected(entry, d)).catch(() => {});
+    const task = quickDetect(f)
+      .then((d) => markDetected(entry, d))
+      .catch(() => {});
+    detectTasks.set(entry, task);
   }
   if (added.length) {
     images.value = images.value.concat(added);
@@ -244,6 +249,8 @@ async function ensureDetected() {
   const worker = async () => {
     while (next < todo.length) {
       const e = todo[next++];
+      const pending = detectTasks.get(e);
+      if (pending) { await pending; continue; } // 已有在飞任务，等它写入结论
       let d = null;
       try { d = await quickDetect(e.blob); } catch { d = null; }
       markDetected(e, d);
@@ -435,7 +442,7 @@ async function downloadFile(idx) {
       triggerDownload("/files?id=" + gid + "&idx=0");
     } else {
       await waitForSw();
-      const jobId = Date.now() + "";
+      const jobId = newJobId();
       const keyRaw = decodeResult.value.key
         ? Array.from(new Uint8Array(await crypto.subtle.exportKey("raw", decodeResult.value.key)))
         : null;
@@ -486,7 +493,7 @@ async function batchDownload() {
           bits: e.bits || 0, name: e.name,
         };
       });
-      const gid = Date.now() + "";
+      const gid = newJobId();
       sendToSW({ type: "decode-group", id: gid, files, bmpFile: decodeResult.value.file, chMap: decodeResult.value.chMap || null, keyRaw, chunkSize: parseInt(chunkSize.value) || 64 });
       for (let i = 0; i < files.length; i++) {
         triggerDownload("/files?id=" + gid + "&idx=" + i);
@@ -539,7 +546,7 @@ async function detectF2P7Index() {
 // F2P7：只把本次要下载的条目交给 SW（子集化，group 用完即删，不留全量引用）
 async function prepareF2P7Decode(indices) {
   await waitForSw();
-  const gid = Date.now() + "";
+  const gid = newJobId();
   sendToSW({
     type: "f2p7-decode-group",
     id: gid,
@@ -561,7 +568,7 @@ async function prepareF2P7Decode(indices) {
 async function prepareF2P6Decode(indices) {
   await waitForSw();
   const rawKey = await crypto.subtle.exportKey("raw", decodeResult.value.indexInfo.key);
-  const gid = Date.now() + "";
+  const gid = newJobId();
   sendToSW({
     type: "f2p6-decode-group", id: gid,
     entries: indices.map((i) => decodeResult.value.indexInfo.entries[i]).map(e => ({ name: e.name, size: e.size, globalOffset: e.globalOffset })),

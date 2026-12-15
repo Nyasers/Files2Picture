@@ -2,6 +2,17 @@
 
 ## 2026-12-15
 
+### 审查修复：任务列表响应式、下载结算、编码协调器语义与背压
+
+- TasksPanel：`running` 改 `reactive(new Map())`（之前普通 Map，运行中任务不显示、进度不动，只在结束时随 history 重算跳出来）；`handleJobsList` 只收 running；`onSWMessage` 返回退订函数，`onUnmounted` 真正退订
+- sw-client：`sendToSW` 在 controller 未就绪时排队（不再静默丢弃，如首次 list-jobs）；`waitForSw` 改为等 `controllerchange` + 15s 兜底，不再 20ms 死循环；`triggerDownload` 改成单一全局分发器（不在每次下载各注册一个消息监听器）；`toast` DOM 降级前判空；新增 `newJobId()` 取代同毫秒碰撞的 `Date.now()`
+- `volumeFileName` 支持非纯数字 id（newJobId 的 base36+随机后缀），不再回退成当前时间
+- 编码协调器：等已建流的卷都编码完再下结论；有卷 30s 没等到请求或分卷出错时报 `job-error`，不再静默报「完成」；分卷流 catch 广播 job-error；同卷重复请求先释放旧等待者（409）
+- 背压：编码 `writeDataBlocks` 与 F2P7 解码流 enqueue 前轮询 `desiredSize`（消费端未拉取就等），不再把整卷/整文件提前解进流队列
+- 编码分卷组未启动（没收到请求）按 TTL 清；`sweepDecodeGroups` 在每条 SW 消息入口都跑；运行中但 30 分钟无活动的 job 由 `sweepFinishedJobs` 回收（`postToClients` 记 `lastActivityAt`）
+- DecodePanel：在飞检测 promise 存入 `detectTasks`，`ensureDetected` 等它而不重发
+- 验证：`node --test tests/` 189 通过；浏览器实测 3 文件编解码 + 批量下载、12 MB 分 2 卷编码（1.7 s 完成、无失败、iframe 清零）、5 MB 单文件解码下载正常
+
 ### 资源回收、并发去重与大列表截断
 
 - SW `listJobs()` 只返回运行中的 job，刷新后已完成的 job 不会再被当成「运行中」恢复；终态 job 在 `postToClients` 记 `finishedAt`，`sweepFinishedJobs` 10 分钟后释放（页面刷新后没人发 `consume` 时兜底）

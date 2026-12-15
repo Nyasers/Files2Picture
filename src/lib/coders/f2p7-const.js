@@ -154,7 +154,14 @@ export function nextChunkLen(globalOffset, offset, fileSize, blockSize) {
  *   多卷：F2P.<shortId>.<卷号>.bmp，卷号十六进制，宽度按最大卷号的实际位数对齐
  */
 export function volumeFileName(id, idx, segCount) {
-  const shortId = (+id || Date.now()).toString(36);
+  const s = String(id);
+  let shortId;
+  if (/^\d+$/.test(s)) shortId = (+s).toString(36);
+  else {
+    // 非纯数字 id（如 newJobId 的 base36+随机后缀）：去掉分隔符取前 8 位
+    shortId = s.replace(/[^0-9a-z]/gi, "").toLowerCase().slice(0, 8);
+    if (!shortId) shortId = Date.now().toString(36);
+  }
   if (segCount <= 1) return "F2P." + shortId + ".bmp";
   const width = Math.max(1, (segCount - 1).toString(16).length);
   return "F2P." + shortId + "." + idx.toString(16).padStart(width, "0") + ".bmp";

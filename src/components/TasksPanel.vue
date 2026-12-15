@@ -33,13 +33,13 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from "vue";
+import { ref, reactive, computed, onMounted, onUnmounted } from "vue";
 import {
-  sendToSW, onSWMessage, onSWReady, onControllerChange
+  sendToSW, onSWMessage
 } from "../lib/sw-client.js";
 
-// 任务状态
-const running = new Map();
+// 任务状态（reactive Map：增删与内部 progress 变化都要能驱动列表重算）
+const running = reactive(new Map());
 const history = ref([]);
 
 const items = computed(() => {
@@ -133,6 +133,7 @@ function handleJobUpdate(msg) {
 
 function handleJobsList(msg) {
   for (const j of msg.jobs) {
+    if (j.status !== "running") continue; // 终态 job 不恢复成「运行中」
     if (!running.has(j.jobId)) running.set(j.jobId, { ...j });
   }
 }
@@ -152,7 +153,6 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
-  // cleanup not needed for single-page app,
-  // but keep for correctness
+  for (const fn of unsubs) if (typeof fn === "function") fn();
 });
 </script>

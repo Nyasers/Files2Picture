@@ -293,6 +293,7 @@ self.addEventListener("message", (event) => {
   const msg = event.data;
   if (!msg || !msg.type) return;
   if (msg.type === "ping") return;
+  sweepDecodeGroups(Date.now());
   switch (msg.type) {
     case "encode": {
       event.waitUntil(runEncode(event, msg));
@@ -577,13 +578,22 @@ function sweepDecodeGroups(now) {
       if (g.createdAt && now - g.createdAt > GROUP_TTL) map.delete(k);
     }
   }
+  // 编码分卷组：协调器未启动（没收到任何分卷请求）的才按 TTL 清，避免删掉正在编码的组
+  for (const [k, g] of pendingEncodeGroups) {
+    if (!g.encodingStarted && g.createdAt && now - g.createdAt > GROUP_TTL)
+      pendingEncodeGroups.delete(k);
+  }
   sweepFinishedJobs(now);
 }
 
-/** 终态 job 保留 10 分钟后释放（页面刷新后没人再发 consume 时兜底） */
+/** 终态 job 保留 10 分钟，运行中但长时间无任何消息的 job 30 分钟后释放 */
+const RUNNING_STALE = 30 * 60 * 1000;
 function sweepFinishedJobs(now) {
   for (const [id, j] of jobs) {
-    if (j.status === "running") continue;
+    if (j.status === "running") {
+      if (j.lastActivityAt && now - j.lastActivityAt > RUNNING_STALE) jobs.delete(id);
+      continue;
+    }
     if (!j.finishedAt) {
       j.finishedAt = now;
       continue;
@@ -659,16 +669,20 @@ function attachHdr() {
 }
 
 function postToClients(msg) {
-  // 终态 job 记下结束时间，供 sweepFinishedJobs 过期释放
-  if (
-    msg &&
-    msg.jobId &&
-    (msg.type === "job-done" ||
-      msg.type === "job-error" ||
-      (msg.type === "job-update" && msg.status === "cancelled"))
-  ) {
+  // 记活动时间：终态 job 供 sweepFinishedJobs 过期释放；运行中 job 用 lastActivityAt 判死
+  if (msg && msg.jobId) {
     const j = jobs.get(msg.jobId);
-    if (j && !j.finishedAt) j.finishedAt = Date.now();
+    if (j) {
+      j.lastActivityAt = Date.now();
+      if (
+        !j.finishedAt &&
+        (msg.type === "job-done" ||
+          msg.type === "job-error" ||
+          (msg.type === "job-update" && msg.status === "cancelled"))
+      ) {
+        j.finishedAt = Date.now();
+      }
+    }
   }
   self.clients.matchAll().then((cs) => {
     for (const c of cs) c.postMessage(msg);
@@ -1008,6 +1022,7 @@ async function runEncode7(event, msg) {
       pending: new Array(segs.length).fill(null),
       encodingStarted: false,
       prefixSum,
+      createdAt: Date.now(),
     });
 
     if (event.source)
@@ -1053,6 +1068,10 @@ async function serveEncodeSegmentStream(id, idx) {
   const streamPromise = new Promise((resolve) => {
     resolveStream = resolve;
   });
+  // 同一卷重复请求：先释放旧等待者，免得它永远挂起
+  if (typeof group.pending[idx] === "function") {
+    group.pending[idx](new Response("重复请求", { status: 409 }));
+  }
   group.pending[idx] = resolveStream;
 
   // 第一个请求触发顺序编码协调器
@@ -1060,6 +1079,12 @@ async function serveEncodeSegmentStream(id, idx) {
     group.encodingStarted = true;
     encodeSegmentsSequentially(id).catch((e) => {
       console.error("顺序编码失败", e);
+      const j = jobs.get(id);
+      if (j && j.status === "running") {
+        j.status = "error";
+        j.error = e.message;
+        postToClients({ type: "job-error", jobId: id, error: e.message });
+      }
       const g = pendingEncodeGroups.get(id);
       if (g) {
         for (let i = 0; i < g.pending.length; i++) {
@@ -1084,6 +1109,17 @@ async function serveEncodeSegmentStream(id, idx) {
 }
 
 /**
+ * 等消费端拉取：流内部队列满时轮询 controller.desiredSize，避免编码/解码抢在下载前面把整卷攒进内存。
+ * （ReadableStreamDefaultController 没有 ready 属性，只能轮询）
+ */
+async function awaitDrain(controller, isCancelled) {
+  while (controller.desiredSize !== null && controller.desiredSize <= 0) {
+    if (isCancelled?.()) throw new Error("已取消");
+    await new Promise((r) => setTimeout(r, 4));
+  }
+}
+
+/**
  * 顺序编码协调器 — 按分卷顺序逐个编码，降低内存峰值
  */
 async function encodeSegmentsSequentially(id) {
@@ -1093,6 +1129,8 @@ async function encodeSegmentsSequentially(id) {
 
   const totalSegs = group.segCount;
   const totalData = job.segInfo.fileTotalData;
+  let attached = 0; // 已收到请求并建好流的分卷数
+  const segDone = []; // 每卷编码完成的 promise
 
   // 编码锁：队列 FIFO，保证一次只有一个分卷在编
   let encoding = false;
@@ -1141,6 +1179,9 @@ async function encodeSegmentsSequentially(id) {
       : 0;
 
     // 创建流，编码在 start() 中通过 acquireLock 串行化
+    let resolveSegDone;
+    const segDonePromise = new Promise((r) => (resolveSegDone = r));
+    segDone.push(segDonePromise);
     const stream = new ReadableStream({
       async start(controller) {
         const release = await acquireLock();
@@ -1182,7 +1223,11 @@ async function encodeSegmentsSequentially(id) {
             return;
           }
 
-          const encOpts = { onProgress: reportProgress, isCancelled };
+          const encOpts = {
+            onProgress: reportProgress,
+            isCancelled,
+            backpressure: () => awaitDrain(controller, isCancelled),
+          };
           if (segInfo.isIndex)
             await encodeIndexSegment7(segInfo, job, push, closeStream, encOpts);
           else
@@ -1193,10 +1238,16 @@ async function encodeSegmentsSequentially(id) {
             controller.error(new Error("已取消"));
           }
         } catch (e) {
-          controller.error(e);
+          try { controller.error(e); } catch {}
           console.error("编码分卷失败", segInfo.segID, e);
+          if (!job.cancelled) {
+            job.status = "error";
+            job.error = e.message || String(e);
+            postToClients({ type: "job-error", jobId: id, error: job.error });
+          }
         } finally {
           release();
+          resolveSegDone();
         }
       },
       cancel() {
@@ -1206,6 +1257,7 @@ async function encodeSegmentsSequentially(id) {
 
     // 立即 resolve，让所有分卷同时拿到 stream
     group.pending[i](stream);
+    attached++;
 
     // 更新主 job 进度
     job.segCompleted = (job.segCompleted || 0) + 1;
@@ -1218,8 +1270,20 @@ async function encodeSegmentsSequentially(id) {
     });
   }
 
+  // 等已建流的卷都编码完（含可能的错误），再下结论
+  await Promise.all(segDone);
+
   // 全部完成
-  if (!job.cancelled) {
+  if (job.cancelled) {
+    job.status = "cancelled";
+  } else if (job.status === "error") {
+    // 分卷流内部已广播 job-error
+  } else if (attached < totalSegs) {
+    // 有卷在 30s 内没等到请求（例如浏览器并发下载限流），不能报「完成」
+    job.status = "error";
+    job.error = "编码未完成：仅 " + attached + "/" + totalSegs + " 卷收到请求";
+    postToClients({ type: "job-error", jobId: id, error: job.error });
+  } else {
     job.status = "done";
     job.progress = 100;
     job.elapsed = job.startedAt ? Date.now() - job.startedAt : null;
@@ -1229,8 +1293,6 @@ async function encodeSegmentsSequentially(id) {
       kind: "encode",
       elapsed: job.elapsed,
     });
-  } else {
-    job.status = "cancelled";
   }
 
   // 清理：未完成的分卷请求 resolve 为 500（防止浏览器挂起等待）
@@ -1559,6 +1621,11 @@ async function serveF2P7DecodeStream(id, idx) {
           const chunk = await queue.shift();
           if (job.cancelled) break;
           if (chunk.length === 0) break;
+          // 背压：消费端没拉走就等，不要一口气把整个文件解进流队列
+          if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+            try { await awaitDrain(controller, () => job.cancelled); } catch { break; }
+            if (job.cancelled) break;
+          }
           controller.enqueue(chunk);
           offset += chunk.length;
           prefetch();
@@ -1588,10 +1655,12 @@ async function serveF2P7DecodeStream(id, idx) {
           });
         }
       } catch (e) {
-        controller.error(e);
-        job.status = "error";
-        job.error = e.message;
-        postToClients({ type: "job-error", jobId: gjId, error: e.message });
+        try { controller.error(e); } catch {}
+        if (!job.cancelled) {
+          job.status = "error";
+          job.error = e.message;
+          postToClients({ type: "job-error", jobId: gjId, error: e.message });
+        }
       }
     },
     cancel() {

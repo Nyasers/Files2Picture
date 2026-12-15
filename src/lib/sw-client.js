@@ -37,6 +37,7 @@ export function toast(m, d = 0x0d00) {
     return;
   }
   // DOM 降级（Vue 接管后不走这里）
+  if (!tc) return;
   const e = document.createElement("div");
   e.className = "toast";
   e.textContent = m;
@@ -50,22 +51,50 @@ export function toast(m, d = 0x0d00) {
 // ── 消息投递 ──
 
 export function sendToSW(msg) {
-  if (swController) swController.postMessage(msg);
+  if (swController) {
+    swController.postMessage(msg);
+    return;
+  }
+  // controller 还没就绪：等它就绪再发，避免消息被静默丢弃（如首次加载的 list-jobs）
+  waitForSw().then(() => {
+    if (swController) swController.postMessage(msg);
+  });
 }
 
 export function waitForSw() {
   if (swController) return Promise.resolve();
+  if (!("serviceWorker" in navigator)) return Promise.resolve();
   return new Promise((resolve) => {
-    const check = () => {
-      if (swController) resolve();
-      else setTimeout(check, 20);
-    };
-    navigator.serviceWorker.ready.then(() => {
-      swController = navigator.serviceWorker.controller;
+    let settled = false;
+    const finish = () => {
+      if (settled || !swController) return;
+      settled = true;
+      clearTimeout(timer);
+      navigator.serviceWorker.removeEventListener("controllerchange", onChange);
       resolve();
+    };
+    const onChange = () => {
+      swController = navigator.serviceWorker.controller;
+      finish();
+    };
+    // 兜底：等不到 controller（如无 SW 环境）时不无限挂起
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      navigator.serviceWorker.removeEventListener("controllerchange", onChange);
+      resolve();
+    }, 15000);
+    navigator.serviceWorker.addEventListener("controllerchange", onChange);
+    navigator.serviceWorker.ready.then(() => {
+      swController = navigator.serviceWorker.controller || swController;
+      finish();
     });
-    check();
   });
+}
+
+/** 生成任务/分组 id（同毫秒内也不碰撞） */
+export function newJobId() {
+  return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
 }
 
 // ── 消息订阅（供 task-manager 注册回调） ──
@@ -73,6 +102,7 @@ export function waitForSw() {
 export function onSWMessage(type, handler) {
   if (!handlerMap.has(type)) handlerMap.set(type, new Set());
   handlerMap.get(type).add(handler);
+  return () => offSWMessage(type, handler);
 }
 
 export function offSWMessage(type, handler) {
@@ -108,11 +138,25 @@ navigator.serviceWorker.addEventListener("message", (event) => {
   }
   const handlers = handlerMap.get(msg.type);
   if (handlers) handlers.forEach((h) => h(msg));
+
+  // 下载结算：统一在这里分发，不为每次 triggerDownload 各注册一个监听器
+  if (msg.type === "job-done" || msg.type === "job-error") {
+    const s = downloadWaiters.get(msg.jobId);
+    if (s) for (const fn of [...s]) fn();
+    // 编码分卷流没有各自的 job-done（只有主 job id），主 job 结束时一并结算
+    if (msg.kind === "encode" && msg.type === "job-done") {
+      const prefix = msg.jobId + "_";
+      for (const [key, set] of [...downloadWaiters]) {
+        if (key.startsWith(prefix)) for (const fn of [...set]) fn();
+      }
+    }
+  }
 });
 
 // ── GET 触发流式下载（REST 风格，隐藏 iframe 触发）──
 
-const TRIGGER_TIMEOUT_MS = 30000; // 30s 兜底，慢设备足够
+const TRIGGER_TIMEOUT_MS = 60000; // 60s 兜底，慢设备足够
+const downloadWaiters = new Map(); // jobId -> Set<settle()>
 
 export function triggerDownload(url) {
   const u = new URL(url, location.origin);
@@ -126,29 +170,25 @@ export function triggerDownload(url) {
   document.body.appendChild(f);
   f.src = url;
 
-  let cleanup;
-  let started = false;
-  const settledPromise = new Promise((resolve) => { cleanup = resolve; });
-
-  const handler = (e) => {
-    const msg = e.data;
-    if (!msg || msg.jobId !== extractedJobId) return;
-    if (msg.type === "job-start") {
-      started = true;
-      return; // 继续等待 job-done / job-error
+  const settledPromise = new Promise((resolve) => {
+    let timer;
+    const finish = () => {
+      const s = downloadWaiters.get(extractedJobId);
+      if (s) {
+        s.delete(finish);
+        if (!s.size) downloadWaiters.delete(extractedJobId);
+      }
+      clearTimeout(timer);
+      resolve();
+    };
+    let s = downloadWaiters.get(extractedJobId);
+    if (!s) {
+      s = new Set();
+      downloadWaiters.set(extractedJobId, s);
     }
-    if (msg.type === "job-done" || msg.type === "job-error") {
-      navigator.serviceWorker.removeEventListener("message", handler);
-      cleanup();
-    }
-  };
-  navigator.serviceWorker.addEventListener("message", handler);
-
-  // 兜底：60s 后无论如何清理
-  setTimeout(() => {
-    navigator.serviceWorker.removeEventListener("message", handler);
-    cleanup();
-  }, 60000);
+    s.add(finish);
+    timer = setTimeout(finish, TRIGGER_TIMEOUT_MS);
+  });
 
   settledPromise.then(() => {
     if (f.parentNode) {

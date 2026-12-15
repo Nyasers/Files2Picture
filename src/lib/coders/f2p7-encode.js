@@ -545,6 +545,9 @@ async function writeDataBlocks(
     const { p, take } = inFlight.shift();
     const cipher = await p;
     if (opts?.isCancelled?.()) return;
+    // 背压：消费端没拉走就不继续写，避免整卷攒在流队列里
+    await opts?.backpressure?.();
+    if (opts?.isCancelled?.()) return;
     sink.writeBlock(cipher);
     written += take;
     opts?.onProgress?.(progLo + progSpan * (written / total));
