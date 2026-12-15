@@ -116,7 +116,7 @@
 <script setup>
 import { ref, computed, watch } from "vue";
 import { fmt } from "../lib/f2p-core.js";
-import { sendToSW, waitForSw, triggerDownload, toast } from "../lib/sw-client.js";
+import { sendToSW, waitForSw, triggerDownload, toast, newJobId } from "../lib/sw-client.js";
 import { chunkSize, targetBmpSize } from "../composables/useSettings.js";
 
 const emit = defineEmits(["encode-done"]);
@@ -219,7 +219,7 @@ async function submitEncode() {
   const pwd = password.value;
   const cs = parseInt(chunkSize.value) || 64;
   const selFiles = files.value.slice();
-  const jobId = Date.now() + "";
+  const jobId = newJobId();
   const bmpSize = (parseInt(targetBmpSize.value) || 0) * 1048576;
 
   if (bmpSize > 0) {
