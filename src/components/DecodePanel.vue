@@ -67,7 +67,7 @@
         </div>
         <div class="file-list-body">
           <div
-            v-for="(img, i) in images"
+            v-for="(img, i) in visibleImages"
             :key="img.id"
             class="file-item"
           >
@@ -79,6 +79,11 @@
             </span>
             <span class="col-size">{{ fmt(img.size) }}</span>
             <button class="btn-remove" @click="removeImage(i)" title="移除">✕</button>
+          </div>
+          <div v-if="images.length > LIST_LIMIT" class="file-list-more">
+            <button class="btn-ghost" @click="showAllImages = !showAllImages">
+              {{ showAllImages ? '收起' : '显示全部 ' + images.length + ' 张' }}
+            </button>
           </div>
         </div>
       </div>
@@ -98,7 +103,7 @@
           </div>
           <div class="file-list-body">
             <div
-              v-for="(entry, i) in decodeResult.entries"
+              v-for="(entry, i) in visibleResults"
               :key="i"
               class="file-item result-item"
             >
@@ -107,6 +112,11 @@
               <span v-if="!isAvailable(i)" class="detect-badge miss" title="缺少数据卷，无法还原">缺卷</span>
               <span class="col-size">{{ fmt(entry.size) }}</span>
               <button class="btn-dl" @click="downloadFile(i)" :disabled="!isAvailable(i)">下载</button>
+            </div>
+            <div v-if="decodeResult.entries.length > LIST_LIMIT" class="file-list-more">
+              <button class="btn-ghost" @click="showAllResults = !showAllResults">
+                {{ showAllResults ? '收起' : '显示全部 ' + decodeResult.entries.length + ' 个' }}
+              </button>
             </div>
           </div>
         </div>
@@ -142,6 +152,20 @@ let dragCount = 0;
 // 解码结果
 const decodeResult = ref(null);
 const selected = reactive({});
+watch(decodeResult, () => { showAllResults.value = false; });
+
+// 大列表截断渲染（上万行 DOM 会卡死页面）
+const LIST_LIMIT = 200;
+const showAllImages = ref(false);
+const showAllResults = ref(false);
+const visibleImages = computed(() =>
+  showAllImages.value ? images.value : images.value.slice(0, LIST_LIMIT),
+);
+const visibleResults = computed(() => {
+  if (!decodeResult.value) return [];
+  const list = decodeResult.value.entries;
+  return showAllResults.value ? list : list.slice(0, LIST_LIMIT);
+});
 
 let idCounter = 0;
 function nextId() { return ++idCounter; }
@@ -178,39 +202,54 @@ const allSelected = computed(() => {
 
 const detectSummary = computed(() => {
   const total = images.value.length;
-  const detected = images.value.filter((i) => i.detected).length;
   if (!total) return "通过文件头自动识别 F2P 格式";
-  return detected + " / " + total + " 个识别为 F2P 格式";
+  return detectedCount.value + " / " + total + " 个识别为 F2P 格式";
 });
+
+// 已检测出结果的张数（单独计数，避免每次检测回调都重算整张列表）
+const detectedCount = ref(0);
 
 // 添加图片（不按后缀筛，格式一律看文件头）
 function addImages(newFiles) {
   const exist = new Set(images.value.map((i) => i.name + "|" + i.size));
-  let added = 0;
+  const added = [];
   for (const f of newFiles) {
     const key = f.name + "|" + f.size;
     if (exist.has(key)) continue;
-    const entry = { id: nextId(), blob: f, name: f.name, size: f.size, detected: null, checked: false };
-    images.value.push(entry);
+    // 用 reactive 对象，让异步检测完成后直接改字段即可（不用再 find 整张表）
+    const entry = reactive({ id: nextId(), blob: f, name: f.name, size: f.size, detected: null, checked: false });
+    added.push(entry);
     exist.add(key);
-    added++;
-
-    // 异步检测（通过 id 找到响应式对象再赋值）
-    quickDetect(f).then((d) => {
-      const target = images.value.find(e => e.id === entry.id);
-      if (target) { target.detected = d; target.checked = true; }
-    }).catch(() => {});
+    quickDetect(f).then((d) => markDetected(entry, d)).catch(() => {});
   }
-  if (added) toast("已添加 " + added + " 张图片");
+  if (added.length) {
+    images.value = images.value.concat(added);
+    toast("已添加 " + added.length + " 张图片");
+  }
 }
 
-/** 检测尚未完成的文件补一次，避免拿 null 当结论 */
+/** 写入检测结论（幂等：ensureDetected 与异步回调都可能到达） */
+function markDetected(entry, d) {
+  if (entry.checked) return;
+  entry.detected = d || null;
+  entry.checked = true;
+  if (d) detectedCount.value++;
+}
+
+/** 检测尚未完成的文件补一次，避免拿 null 当结论（并发 8，不串行） */
 async function ensureDetected() {
-  for (const e of images.value) {
-    if (e.checked) continue;
-    try { e.detected = await quickDetect(e.blob); } catch { e.detected = null; }
-    e.checked = true;
-  }
+  const todo = images.value.filter((e) => !e.checked);
+  if (!todo.length) return;
+  let next = 0;
+  const worker = async () => {
+    while (next < todo.length) {
+      const e = todo[next++];
+      let d = null;
+      try { d = await quickDetect(e.blob); } catch { d = null; }
+      markDetected(e, d);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(8, todo.length) }, () => worker()));
 }
 
 function removeImage(i) {
@@ -220,6 +259,9 @@ function removeImage(i) {
 function resetAll() {
   images.value = [];
   decodeResult.value = null;
+  detectedCount.value = 0;
+  showAllImages.value = false;
+  showAllResults.value = false;
   for (const key of Object.keys(selected)) delete selected[key];
 }
 
@@ -455,31 +497,34 @@ async function batchDownload() {
   }
 }
 
-// F2P7：用 54 字节头识别索引卷，并收集同批数据卷
+// F2P7：用 54 字节头识别索引卷，并收集同批数据卷（分批并发读头）
 async function detectF2P7Index() {
   let indexBlob = null;
   let indexHeader = null;
   const dataSegments = [];
-  for (const e of images.value) {
-    let h;
-    try {
-      h = await decodeHeader7(e.blob);
-    } catch {
-      continue; // 非 F2P7 BMP，跳过
-    }
-    if (h.segID === 0) {
-      if (indexBlob) throw new Error("出现多个索引卷");
-      indexBlob = e.blob;
-      indexHeader = h;
-    } else {
-      dataSegments.push({
-        segID: h.segID,
-        blob: e.blob,
-        dataSize: h.dataLen,
-        bfOffBits: h.bfOffBits,
-        material: h.material,
-        C: h.C,
-      });
+  const list = images.value;
+  for (let k = 0; k < list.length; k += 64) {
+    const batch = list.slice(k, k + 64);
+    const heads = await Promise.all(
+      batch.map((e) => decodeHeader7(e.blob).catch(() => null)),
+    );
+    for (let m = 0; m < batch.length; m++) {
+      const h = heads[m];
+      if (!h) continue; // 非 F2P7 BMP，跳过
+      if (h.segID === 0) {
+        if (indexBlob) throw new Error("出现多个索引卷");
+        indexBlob = batch[m].blob;
+        indexHeader = h;
+      } else {
+        dataSegments.push({
+          segID: h.segID,
+          blob: batch[m].blob,
+          dataSize: h.dataLen,
+          bfOffBits: h.bfOffBits,
+          material: h.material,
+          C: h.C,
+        });
+      }
     }
   }
   if (!indexBlob) return null;

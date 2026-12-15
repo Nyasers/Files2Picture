@@ -431,6 +431,13 @@ body {
   background: transparent;
 }
 
+.file-list-more {
+  display: flex;
+  justify-content: center;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+}
+
 .file-list {
   margin-top: 12px;
   background: var(--bg-elevated);

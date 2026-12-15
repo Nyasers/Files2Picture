@@ -87,7 +87,7 @@
         </div>
         <div class="file-list-body" ref="fileBodyEl">
           <div
-            v-for="(f, i) in files"
+            v-for="(f, i) in visibleFiles"
             :key="f.id"
             class="file-item"
             :class="{ dragging: dragIdx === i }"
@@ -101,6 +101,11 @@
             <span class="col-name" :title="f.name">{{ f.name }}</span>
             <span class="col-size">{{ fmt(f.size) }}</span>
             <button class="btn-remove" @click="removeFile(i)" title="移除">✕</button>
+          </div>
+          <div v-if="files.length > LIST_LIMIT" class="file-list-more">
+            <button class="btn-ghost" @click="showAllFiles = !showAllFiles">
+              {{ showAllFiles ? '收起' : '显示全部 ' + files.length + ' 个' }}
+            </button>
           </div>
         </div>
       </div>
@@ -121,6 +126,13 @@ const password = ref("");
 const encoding = ref(false);
 const dragOver = ref(false);
 const bmpSizeWarn = ref("");
+
+// 大列表截断渲染（上万行 DOM 会卡死页面）
+const LIST_LIMIT = 200;
+const showAllFiles = ref(false);
+const visibleFiles = computed(() =>
+  showAllFiles.value ? files.value : files.value.slice(0, LIST_LIMIT),
+);
 
 const totalSize = computed(() => files.value.reduce((s, f) => s + f.size, 0));
 let dragCount = 0;
@@ -144,7 +156,7 @@ function addFiles(newFiles) {
 }
 
 function removeFile(i) { files.value.splice(i, 1); }
-function clearFiles() { files.value = []; }
+function clearFiles() { files.value = []; showAllFiles.value = false; }
 function sortByName() { files.value.sort((a, b) => a.name.localeCompare(b.name)); }
 function sortBySize() { files.value.sort((a, b) => a.size - b.size); }
 
@@ -182,7 +194,7 @@ function indexFixedBytes(list) {
   let table = vs(list.length);
   for (const f of list) {
     const nl = enc.encode(f.name).length;
-    table += 1 + vs(f.size) + vs(nl) + nl; // flags + size + pathLen + path
+    table += vs(f.size) + nl + 1; // v1 口径：size + path + NUL（不扣压缩，保守上界）
   }
   return 54 + (table + 16); // bfOffBits 最小固定开销（含表段 16B tag）
 }

@@ -359,7 +359,7 @@ self.addEventListener("fetch", async (event) => {
           if (!decJob) return new Response("未找到任务", { status: 404 });
           const fileName = decJob.name || "file.bin";
           const hash = await computeFileHash(id);
-          fileRoutes.set(hash, { id });
+          fileRoutes.set(hash, { id, createdAt: Date.now() });
           return Response.redirect(
             "/file/" + hash + "/" + encodeURIComponent(fileName),
             302,
@@ -380,7 +380,7 @@ self.addEventListener("fetch", async (event) => {
             return new Response("索引无效", { status: 400 });
           const fileName = f2p7Group.entries[i].name || "file.bin";
           const hash = await computeFileHash(id, i);
-          fileRoutes.set(hash, { id, idx: i, kind: "f2p7-decode" });
+          fileRoutes.set(hash, { id, idx: i, kind: "f2p7-decode", createdAt: Date.now() });
           return Response.redirect(
             "/file/" + hash + "/" + encodeURIComponent(fileName),
             302,
@@ -392,7 +392,7 @@ self.addEventListener("fetch", async (event) => {
             return new Response("索引无效", { status: 400 });
           const fileName = f2p6Group.entries[i].name || "file.bin";
           const hash = await computeFileHash(id, i);
-          fileRoutes.set(hash, { id, idx: i, kind: "f2p6-decode" });
+          fileRoutes.set(hash, { id, idx: i, kind: "f2p6-decode", createdAt: Date.now() });
           return Response.redirect(
             "/file/" + hash + "/" + encodeURIComponent(fileName),
             302,
@@ -404,7 +404,7 @@ self.addEventListener("fetch", async (event) => {
             return new Response("索引无效", { status: 400 });
           const fileName = volumeFileName(id, i, encGroup.segCount);
           const hash = await computeFileHash(id, i);
-          fileRoutes.set(hash, { id, idx: i, kind: "encode" });
+          fileRoutes.set(hash, { id, idx: i, kind: "encode", createdAt: Date.now() });
           return Response.redirect(
             "/file/" + hash + "/" + encodeURIComponent(fileName),
             302,
@@ -415,7 +415,7 @@ self.addEventListener("fetch", async (event) => {
           return new Response("索引无效", { status: 400 });
         const fileName = decGroup.files[i].name || "file.bin";
         const hash = await computeFileHash(id, i);
-        fileRoutes.set(hash, { id, idx: i });
+        fileRoutes.set(hash, { id, idx: i, createdAt: Date.now() });
         return Response.redirect(
           "/file/" + hash + "/" + encodeURIComponent(fileName),
           302,
@@ -511,6 +511,7 @@ function handleDecodeStreamPrepare(event, msg) {
     chMap: chMap || null,
     chunkSize,
     keyPromise,
+    createdAt: Date.now(),
   });
 
   if (event.source)
@@ -562,17 +563,32 @@ function handleDecodeGroup(event, msg) {
 
 // ── 工具 ──
 
-/** 解码分组兜底清理：长时间未用完的 group 连同 key / 块缓存一并释放 */
+/** 兜底清理：长时间未用完的 group / 单文件任务 / 路由连同 key、块缓存、Blob 引用一并释放 */
 const GROUP_TTL = 10 * 60 * 1000;
 function sweepDecodeGroups(now) {
   for (const map of [
     pendingDecodeGroups,
     pendingF2P6DecodeGroups,
     pendingF2P7DecodeGroups,
+    pendingDecodeStreams,
+    fileRoutes,
   ]) {
     for (const [k, g] of map) {
       if (g.createdAt && now - g.createdAt > GROUP_TTL) map.delete(k);
     }
+  }
+  sweepFinishedJobs(now);
+}
+
+/** 终态 job 保留 10 分钟后释放（页面刷新后没人再发 consume 时兜底） */
+function sweepFinishedJobs(now) {
+  for (const [id, j] of jobs) {
+    if (j.status === "running") continue;
+    if (!j.finishedAt) {
+      j.finishedAt = now;
+      continue;
+    }
+    if (now - j.finishedAt > GROUP_TTL) jobs.delete(id);
   }
 }
 
@@ -643,6 +659,17 @@ function attachHdr() {
 }
 
 function postToClients(msg) {
+  // 终态 job 记下结束时间，供 sweepFinishedJobs 过期释放
+  if (
+    msg &&
+    msg.jobId &&
+    (msg.type === "job-done" ||
+      msg.type === "job-error" ||
+      (msg.type === "job-update" && msg.status === "cancelled"))
+  ) {
+    const j = jobs.get(msg.jobId);
+    if (j && !j.finishedAt) j.finishedAt = Date.now();
+  }
   self.clients.matchAll().then((cs) => {
     for (const c of cs) c.postMessage(msg);
   });
@@ -664,8 +691,12 @@ function consumeJob(id) {
     jobs.delete(id);
 }
 function listJobs() {
+  sweepFinishedJobs(Date.now());
   const list = [];
-  for (const [id, j] of jobs)
+  // 只返回运行中的 job：终态 job 的 job-done/error 已经广播过；
+  // 刷新后重新拉取时不能把已结束的 job 当成「运行中」恢复
+  for (const [id, j] of jobs) {
+    if (j.status !== "running") continue;
     list.push({
       jobId: id,
       kind: j.kind,
@@ -680,6 +711,7 @@ function listJobs() {
       error: j.error,
       decodedFiles: j.decodedFiles,
     });
+  }
   postToClients({ type: "jobs-list", jobs: list });
 }
 
@@ -1424,50 +1456,60 @@ async function serveF2P7DecodeStream(id, idx) {
   if (group.dispatched >= group.entries.length)
     pendingF2P7DecodeGroups.delete(id);
 
-  // 卷头只解析一次，缓存在 group 上（同批多文件共用）
-  if (!group.prepared) {
-    const ih = await decodeHeader7(group.indexBlob);
-    const indexInfo = {
-      key: group.key,
-      entries: group.entries,
-      dataInIndex: ih.dataLen,
-      bfOffBits: ih.bfOffBits,
-      w: ih.w,
-      h: ih.h,
-      material: ih.material,
-      batchId: ih.batchId,
-      segID: 0,
-      C: ih.C,
-      dataCipherLen: ih.C,
-      blob: group.indexBlob,
-      version: ih.version,
-      blockSize: ih.blockSize,
-    };
+  // 卷头只解析一次，缓存在 group 上（同批多文件共用）；缓存 promise 避免并发下载时重复重建
+  if (!group.preparedPromise) {
+    group.preparedPromise = (async () => {
+      const ih = await decodeHeader7(group.indexBlob);
+      const indexInfo = {
+        key: group.key,
+        entries: group.entries,
+        dataInIndex: ih.dataLen,
+        bfOffBits: ih.bfOffBits,
+        w: ih.w,
+        h: ih.h,
+        material: ih.material,
+        batchId: ih.batchId,
+        segID: 0,
+        C: ih.C,
+        dataCipherLen: ih.C,
+        blob: group.indexBlob,
+        version: ih.version,
+        blockSize: ih.blockSize,
+      };
 
-    // 各数据卷：读头并比对 batchId，重建 { segID, dataSize, bfOffBits, material, C, blob }
-    const dataSegments = [];
-    for (const seg of group.dataSegments || []) {
-      const dh = await decodeHeader7(seg.blob);
-      if (dh.segID === 0) continue;
-      if ((dh.batchId >>> 0) !== (indexInfo.batchId >>> 0))
-        throw new Error("E_BATCH: 分卷 batchId 不一致（卷 " + dh.segID + "）");
-      dataSegments.push({
-        segID: dh.segID,
-        dataSize: dh.dataLen,
-        bfOffBits: dh.bfOffBits,
-        material: dh.material,
-        C: dh.C,
-        blob: seg.blob,
-      });
-    }
-    dataSegments.sort((a, b) => a.segID - b.segID);
-    group.prepared = {
-      indexInfo,
-      dataSegments,
-      segs: buildSegmentMap(indexInfo, dataSegments),
-    };
+      // 各数据卷：并发读头（每批 64）并比对 batchId
+      const segsSrc = group.dataSegments || [];
+      const dataSegments = [];
+      for (let k = 0; k < segsSrc.length; k += 64) {
+        const batch = segsSrc.slice(k, k + 64);
+        const heads = await Promise.all(batch.map((s) => decodeHeader7(s.blob)));
+        for (let m = 0; m < batch.length; m++) {
+          const dh = heads[m];
+          if (dh.segID === 0) continue;
+          if ((dh.batchId >>> 0) !== (indexInfo.batchId >>> 0))
+            throw new Error("E_BATCH: 分卷 batchId 不一致（卷 " + dh.segID + "）");
+          dataSegments.push({
+            segID: dh.segID,
+            dataSize: dh.dataLen,
+            bfOffBits: dh.bfOffBits,
+            material: dh.material,
+            C: dh.C,
+            blob: batch[m].blob,
+          });
+        }
+      }
+      dataSegments.sort((a, b) => a.segID - b.segID);
+      return {
+        indexInfo,
+        dataSegments,
+        segs: buildSegmentMap(indexInfo, dataSegments),
+      };
+    })().catch((e) => {
+      group.preparedPromise = null;
+      throw e;
+    });
   }
-  const { indexInfo, dataSegments, segs } = group.prepared;
+  const { indexInfo, dataSegments, segs } = await group.preparedPromise;
 
   const fileSize = entry.size;
   const headers = attachHdr();
