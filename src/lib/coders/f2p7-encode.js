@@ -176,6 +176,7 @@ export function buildBmp7Header(p) {
  */
 export function createBmp7Sink(headerBytes, push, chunkCap) {
   const cap = Math.max(65536, chunkCap || DEFAULT_CHUNK_CAP);
+  // 缓冲按需分配：全走 writeBlock 时只在头/表那一次占用，flush 后释放
   let buf = new Uint8Array(cap);
   let off = headerBytes.length;
   buf.set(headerBytes, 0);
@@ -185,7 +186,7 @@ export function createBmp7Sink(headerBytes, push, chunkCap) {
   function flush() {
     if (off === 0) return;
     push(off === buf.length ? buf : buf.subarray(0, off));
-    buf = new Uint8Array(cap);
+    buf = null;
     off = 0;
   }
 
@@ -195,10 +196,14 @@ export function createBmp7Sink(headerBytes, push, chunkCap) {
     },
     write(src) {
       if (done) throw new Error("BMP 流已结束");
+      if (!buf) buf = new Uint8Array(cap);
       let i = 0;
       const n = src.length;
       while (i < n) {
-        if (off === buf.length) flush();
+        if (off === buf.length) {
+          flush();
+          buf = new Uint8Array(cap);
+        }
         const room = buf.length - off;
         const take = room < n - i ? room : n - i;
         if (take === n && i === 0) buf.set(src, off);
@@ -237,6 +242,7 @@ export async function buildFileTable(files, version = F2P7_VERSION) {
   if (!params) throw new Error("未知版本 0x" + version.toString(16));
   const enc = new TextEncoder();
   const parts = [encodeVarint(files.length)];
+  const NUL = new Uint8Array(1);
   for (const f of files) {
     const path = enc.encode(f.name);
     if (params.entryFlags) parts.push(encodeVarint(0));
@@ -245,7 +251,7 @@ export async function buildFileTable(files, version = F2P7_VERSION) {
     if (!params.pathLen && path.includes(0))
       throw new Error("文件名含 NUL，无法用终止符布局: " + JSON.stringify(f.name));
     parts.push(path);
-    if (!params.pathLen) parts.push(new Uint8Array(1));
+    if (!params.pathLen) parts.push(NUL);
   }
   const raw = concatBytes(parts);
   return params.tableCompressed ? deflateRaw(raw) : raw;
@@ -412,7 +418,7 @@ export async function precomputeSegments(files, targetBmpSize, version = F2P7_VE
 export async function encodeIndexSegment(seg, job, push, closeStream, opts) {
   if (seg.segID !== 0) throw new Error("encodeIndexSegment 只接受索引分卷 (segID=0)");
   const { files, fileTable, password } = job;
-  const starts = buildStarts(files);
+  const starts = job.starts ?? (job.starts = buildStarts(files));
 
   const material = job.material || randomBytes(8);
   const batchId = job.batchId != null ? job.batchId : randomU32();
@@ -468,7 +474,7 @@ export async function encodeIndexSegment(seg, job, push, closeStream, opts) {
 export async function encodeDataSegment(seg, job, push, closeStream, opts) {
   if (seg.segID === 0) throw new Error("encodeDataSegment 不接受索引分卷");
   const { files } = job;
-  const starts = buildStarts(files);
+  const starts = job.starts ?? (job.starts = buildStarts(files));
   if (!job.key) throw new Error("编码数据卷前必须先编码索引卷（缺 key）");
 
   const material = randomBytes(8); // 数据卷各自独立 material，不参与 KDF

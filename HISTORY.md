@@ -2,6 +2,17 @@
 
 ## 2026-12-15
 
+### 资源回收、并发去重与大列表截断
+
+- SW `listJobs()` 只返回运行中的 job，刷新后已完成的 job 不会再被当成「运行中」恢复；终态 job 在 `postToClients` 记 `finishedAt`，`sweepFinishedJobs` 10 分钟后释放（页面刷新后没人发 `consume` 时兜底）
+- `sweepDecodeGroups` 把 `pendingDecodeStreams` 与 `fileRoutes` 一并按 10 分钟 TTL 清理（两者创建时记 `createdAt`）
+- F2P7 解码 prepared 改用 promise 缓存：并发下载时不再各自重建（万卷场景会重复读上万次头），数据卷头每批 64 并发读
+- 编码：sink `flush` 后释放缓冲，全走 `writeBlock` 的编码不再每卷多分配 4 MiB；`encodeDataSegment` 复用 `job.starts`（不再每卷 O(文件数) 重建）；`buildFileTable` 复用 NUL 单字节数组
+- DecodePanel：异步检测改为 reactive entry 直接改字段 + `detectedCount` 计数，去掉每个回调 O(n) 的 `find` 与 `detectSummary` 重算；`ensureDetected` 并发 8；`detectF2P7Index` 分批并发读头；图片列表与结果列表超过 200 行截断渲染，可点「显示全部」展开
+- EncodePanel：列表同样 200 行截断；`indexFixedBytes` 按 v1 表布局（去 flags/pathLen）重算，仍是不计压缩的保守上界
+- 新增 3 条测试：sink `writeBlock` 与 `write` 交错、仅头/表 `finish` 长度精确、多卷编码 `job.starts` 复用
+- 验证：`node --test tests/` 188 通过；浏览器实测 3 文件包提取/批量下载、250 文件包截断→展开 250、205 文件编码列表截断→展开、编码生成完成
+
 ### 去掉条目 flags 空字节，升版本 0x0001
 
 - 条目布局从 `[flags][size][pathLen][path]` 改为 `[size][pathLen][path]`，每条少 1 字节

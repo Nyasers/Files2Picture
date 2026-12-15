@@ -18,6 +18,8 @@ import {
   chooseGeometry,
   dataCipherLen,
   buildFileTable,
+  createBmp7Sink,
+  concatBytes,
 } from "../src/lib/coders/f2p7-encode.js";
 import {
   decodeHeader,
@@ -586,4 +588,47 @@ test("重名文件解码端保留（顺序不变）", async () => {
   assert.equal(d.files.length, 2);
   assert.ok(eqBytes(d.files[0].data, c0));
   assert.ok(eqBytes(d.files[1].data, c1));
+});
+
+test("createBmp7Sink：writeBlock 直推与 write 交错，字节流无丢失无补零", () => {
+  const header = seq(54, 1);
+  const out = [];
+  const sink = createBmp7Sink(header, (c) => out.push(c), 1024);
+  const b1 = seq(600, 2);
+  const b2 = seq(600, 3);
+  const t1 = new Uint8Array([1, 2, 3]);
+  const t2 = seq(500, 4);
+  sink.writeBlock(b1);
+  sink.writeBlock(b2);
+  sink.write(t1);
+  sink.write(t2);
+  sink.finish();
+
+  const expect = concatBytes([header, b1, b2, t1, t2]);
+  assert.equal(sink.written, expect.length);
+  assert.ok(eqBytes(concatBytes(out), expect));
+
+  // writeBlock 直推的是传入数组本身（未拷贝）
+  assert.ok(out.some((c) => c === b1));
+});
+
+test("createBmp7Sink：仅头/表时 finish 输出的长度精确", () => {
+  const header = seq(54, 5);
+  const out = [];
+  const sink = createBmp7Sink(header, (c) => out.push(c), 65536);
+  sink.write(seq(20, 6));
+  sink.finish();
+  assert.equal(sink.written, 74);
+  assert.ok(eqBytes(concatBytes(out), concatBytes([header, seq(20, 6)])));
+});
+
+test("多卷编码 job.starts 只建一次（索引卷写入后数据卷复用）", async () => {
+  const files = [mkFile("a.bin", rnd(1000, 1)), mkFile("b.bin", rnd(2000, 2))];
+  const r = await encodeAll(files, "pw", 1024);
+  assert.ok(r.segInfo.segments.length > 1);
+  assert.ok(r.job.starts instanceof Float64Array);
+  assert.equal(r.job.starts.length, 3);
+  const d = await decodeAll(r.blobs, "pw");
+  assert.ok(eqBytes(d.files[0].data, new Uint8Array(await files[0].arrayBuffer())));
+  assert.ok(eqBytes(d.files[1].data, new Uint8Array(await files[1].arrayBuffer())));
 });
