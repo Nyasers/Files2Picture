@@ -2,6 +2,14 @@
 
 ## 2026-12-15
 
+### 响应浏览器暂停/取消：全路径背压与取消通知
+
+- 背压补全到全部下载流：legacy 单文件/分组解码、F2P6 解码流 enqueue 前均检查 `desiredSize`（与 F2P7、编码一致），消费端不拉取就等
+- 编码分卷流 cancel：除了置 `job.cancelled`，补发 `job-update cancelled`（任务面板立即变「已取消」）；协调器 cancelled 分支同样兜底通知
+- 取消后 `reportProgress` 不再上报编码器收尾的 `onProgress(1)`（不再出现取消后跳到 100% 的消息）
+- 浏览器实测（dist + 本地静态服）：300 MB 编码，读一块后停住 → 进度停在 23% 不再上涨（背压生效），恢复读取后读完 300 MB 正常 `job-done`；中途 `reader.cancel()` → 收到 `job-update cancelled`
+- 注意：暂停响应不是瞬时的，浏览器传输层会先缓冲（本机约 70 MB）才会把反压传到 SW；暂停后的缓冲上限由浏览器决定，非本侧可控
+
 ### 审查修复：任务列表响应式、下载结算、编码协调器语义与背压
 
 - TasksPanel：`running` 改 `reactive(new Map())`（之前普通 Map，运行中任务不显示、进度不动，只在结束时随 history 重算跳出来）；`handleJobsList` 只收 running；`onSWMessage` 返回退订函数，`onUnmounted` 真正退订

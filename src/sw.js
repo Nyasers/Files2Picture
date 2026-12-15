@@ -781,6 +781,10 @@ async function serveDecodeStream(id) {
               decJob.bits,
             );
           if (job.cancelled) break;
+          if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+            try { await awaitDrain(controller, () => job.cancelled); } catch { break; }
+            if (job.cancelled) break;
+          }
           controller.enqueue(out);
           left -= take;
           pos += take;
@@ -881,6 +885,10 @@ async function serveGroupStream(id, idx, filename) {
               fi.bits,
             );
           if (job.cancelled) break;
+          if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+            try { await awaitDrain(controller, () => job.cancelled); } catch { break; }
+            if (job.cancelled) break;
+          }
           controller.enqueue(out);
           left -= take;
           pos += take;
@@ -1196,6 +1204,7 @@ async function encodeSegmentsSequentially(id) {
 
           const reportProgress = (fraction) => {
             if (totalData <= 0) return;
+            if (job.cancelled) return; // 取消后编码器收尾时的 onProgress(1) 不再上报
             const overall =
               (completedBefore + fraction * segInfo.dataSize) / totalData;
             const pct = Math.min(100, Math.round(overall * 100));
@@ -1252,6 +1261,10 @@ async function encodeSegmentsSequentially(id) {
       },
       cancel() {
         job.cancelled = true;
+        if (job.status !== "cancelled") {
+          job.status = "cancelled";
+          postToClients({ type: "job-update", jobId: id, status: "cancelled" });
+        }
       },
     });
 
@@ -1276,6 +1289,9 @@ async function encodeSegmentsSequentially(id) {
   // 全部完成
   if (job.cancelled) {
     job.status = "cancelled";
+    if (!job.finishedAt) {
+      postToClients({ type: "job-update", jobId: id, status: "cancelled" });
+    }
   } else if (job.status === "error") {
     // 分卷流内部已广播 job-error
   } else if (attached < totalSegs) {
@@ -1387,6 +1403,10 @@ async function serveF2P6DecodeStream(id, idx) {
           );
           if (job.cancelled) break;
           if (chunk.length === 0) break;
+          if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+            try { await awaitDrain(controller, () => job.cancelled); } catch { break; }
+            if (job.cancelled) break;
+          }
           controller.enqueue(chunk);
           offset += chunk.length;
           const pct = Math.min(100, Math.round((offset / fileSize) * 100));
