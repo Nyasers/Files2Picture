@@ -1422,26 +1422,40 @@ async function serveF2P7DecodeStream(id, idx) {
   postToClients({ type: "job-new", jobId: gjId, ...job });
 
   const blockSize = indexInfo.blockSize || 524288;
+  const LOOKAHEAD = 4; // 并发预取块数
   const stream = new ReadableStream({
     async start(controller) {
       postToClients({ type: "job-start", jobId: gjId });
       try {
+        // 预取窗口：最多 LOOKAHEAD 块并行解密，按序 enqueue
+        let nextStart = 0;
+        const queue = [];
+        const prefetch = () => {
+          while (nextStart < fileSize && queue.length < LOOKAHEAD) {
+            const off = nextStart;
+            const take = nextChunkLen(entry.globalOffset, off, fileSize, blockSize);
+            nextStart += take;
+            const p = extractFileDataRange7(
+              indexInfo,
+              dataSegments,
+              idx,
+              off,
+              take,
+              { cache: group.blockCache },
+            );
+            p.catch(() => {}); // 错误在 await 时抛出
+            queue.push(p);
+          }
+        };
+        prefetch();
         let offset = 0;
-        while (offset < fileSize && !job.cancelled) {
-          // 切片止于块边界，每块最多解一次
-          const take = nextChunkLen(entry.globalOffset, offset, fileSize, blockSize);
-          const chunk = await extractFileDataRange7(
-            indexInfo,
-            dataSegments,
-            idx,
-            offset,
-            take,
-            { cache: group.blockCache },
-          );
+        while (queue.length && !job.cancelled) {
+          const chunk = await queue.shift();
           if (job.cancelled) break;
           if (chunk.length === 0) break;
           controller.enqueue(chunk);
           offset += chunk.length;
+          prefetch();
           const pct = Math.min(100, Math.round((offset / fileSize) * 100));
           if (pct !== job.progress) {
             job.progress = pct;
