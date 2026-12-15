@@ -484,7 +484,10 @@ export async function encodeDataSegment(seg, job, push, closeStream, opts) {
   opts?.onProgress?.(1);
 }
 
-/** 逐块加密并写入一段文件数据（段内块序号从 0 起） */
+/** 块级并发度：读块与 GCM 并行，写 sink 仍按块序 */
+export const BLOCK_CONCURRENCY = 4;
+
+/** 逐块加密并写入一段文件数据（段内块序号从 0 起，最多 concurrency 块并行） */
 async function writeDataBlocks(
   sink, files, starts, seg, key, material, opts, progLo, progSpan, blockSize = BLOCK_SIZE,
 ) {
@@ -496,18 +499,37 @@ async function writeDataBlocks(
     opts?.onProgress?.(progLo + progSpan);
     return;
   }
-  let off = 0;
-  let block = 0;
-  while (off < total) {
+  const concurrency = Math.max(1, Math.min(opts?.concurrency ?? BLOCK_CONCURRENCY, 16));
+  let nextOff = 0;
+  let nextBlock = 0;
+  let written = 0;
+  const inFlight = []; // { p, take }
+
+  const launch = () => {
+    while (inFlight.length < concurrency && nextOff < total) {
+      const blockIndex = nextBlock++;
+      const off = nextOff;
+      const take = Math.min(blockSize, total - off);
+      nextOff += take;
+      const p = (async () => {
+        const data = await readGlobalData(files, starts, seg.dataOffset + off, take);
+        if (data.length < take) throw new Error("读取文件数据不足 @" + off);
+        return aesGcmEncrypt(data, key, material, blockIndex);
+      })();
+      p.catch(() => {}); // 错误在 await 时抛出，这里只避免未处理拒绝
+      inFlight.push({ p, take });
+    }
+  };
+
+  launch();
+  while (inFlight.length) {
+    const { p, take } = inFlight.shift();
+    const cipher = await p;
     if (opts?.isCancelled?.()) return;
-    const take = Math.min(blockSize, total - off);
-    const data = await readGlobalData(files, starts, seg.dataOffset + off, take);
-    if (data.length < take) throw new Error("读取文件数据不足 @" + off);
-    const cipher = await aesGcmEncrypt(data, key, material, block);
     sink.write(cipher);
-    off += take;
-    block++;
-    opts?.onProgress?.(progLo + progSpan * (off / total));
+    written += take;
+    opts?.onProgress?.(progLo + progSpan * (written / total));
+    launch();
   }
 }
 

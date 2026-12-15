@@ -46,9 +46,17 @@
 - `serveF2P7DecodeStream` 不再固定 512 KiB 切片：`nextChunkLen` 止于 GCM 块边界，v1 1 MiB 块每块只解一次（原先每块被两个 512 KiB chunk 各解一遍）
 - 新增明文块缓存 `group.blockCache`（FIFO 4 块 ≈ 4 MiB）：`extractFileDataRange(..., { cache })` 命中即切块，同批小文件共享块只解一次
 - 卷头与 segment map 只解析一次，缓存在 `group.prepared`（原先每个文件重新 `decodeHeader` 全部卷）
-- 实测（Node 16 核）：并发加密 par 4/8 → 1.4–1.9×，但 spec 实测端到端瓶颈是下载写盘 364 MB/s，块级并行不划算，未做
+- 实测（Node 16 核）：并发加密 par 4/8 → 1.4–1.9×；当时以「写盘瓶颈」为由未做，下一轮补上（见下节）
 - sink 每块 1 MiB 复制 + 每 4 MiB 新分配缓冲未改（收益 ~0.1 ms/MiB，涉及缓冲所有权，不划算）
 - 测试：`nextChunkLen` 边界；缓存命中只解一次；1.5 MiB 流式模拟只解 2 块
+
+### 块级并行：编码并发读+加密，解码并发预取
+
+- 编码：`writeDataBlocks` 并发 4 块（`BLOCK_CONCURRENCY`，可 `opts.concurrency` 覆盖）：读块与 GCM 并行，写 sink 仍按块序；取消与错误照常传播
+- 解码：`serveF2P7DecodeStream` 预取窗口 4 块（`LOOKAHEAD`）并发解密、按序 enqueue
+- 实测（Node，64 MiB 含 KDF 128 ms）：c1 299 ms / c2 238 / c4 240 / c8 252；去 KDF 约 171 → 110 ms（~1.5×）
+- 内存峰值：编码 4 块 × 2 MiB ≈ 8 MiB；解码预取 4 块明文 ≈ 4 MiB + 块缓存 4 MiB
+- 测试：185 全量在默认并发 4 下通过；浏览器实测 5 MiB 编码完成、3 MiB 多文件解码并批量下载完成
 
 ## 2026-12-14
 
