@@ -17,6 +17,7 @@ import {
 import {
   decodeHeader as decodeHeader7,
   extractFileDataRange as extractFileDataRange7,
+  buildSegmentMap,
 } from "./lib/coders/f2p7-decode.js";
 import { volumeFileName, nextChunkLen } from "./lib/coders/f2p7-const.js";
 
@@ -540,6 +541,7 @@ function handleDecodeGroup(event, msg) {
       )
     : Promise.resolve(null);
 
+  sweepDecodeGroups(Date.now());
   pendingDecodeGroups.set(id, {
     bmpFile,
     files: files.map((f) => ({
@@ -551,6 +553,7 @@ function handleDecodeGroup(event, msg) {
     chunkSize: chunkSize || 64,
     chMap: chMap || null,
     dispatched: 0,
+    createdAt: Date.now(),
   });
 
   if (event.source)
@@ -558,6 +561,61 @@ function handleDecodeGroup(event, msg) {
 }
 
 // ── 工具 ──
+
+/** 解码分组兜底清理：长时间未用完的 group 连同 key / 块缓存一并释放 */
+const GROUP_TTL = 10 * 60 * 1000;
+function sweepDecodeGroups(now) {
+  for (const map of [
+    pendingDecodeGroups,
+    pendingF2P6DecodeGroups,
+    pendingF2P7DecodeGroups,
+  ]) {
+    for (const [k, g] of map) {
+      if (g.createdAt && now - g.createdAt > GROUP_TTL) map.delete(k);
+    }
+  }
+}
+
+/**
+ * F2P6 解码分组准备（legacy）：存卷信息与条目，后续由 serveF2P6DecodeStream 消费。
+ */
+async function handleF2P6DecodePrepare(event, msg) {
+  const {
+    id,
+    entries,
+    keyRaw,
+    indexBlob,
+    indexSegSalt,
+    dataInIndex,
+    indexDataPayloadOffset,
+    dataSegments,
+    chunkSize,
+  } = msg;
+  if (!id || !entries || !entries.length || !indexBlob) {
+    if (event.source)
+      event.source.postMessage({
+        type: "f2p6-decode-error",
+        id,
+        error: "参数不足",
+      });
+    return;
+  }
+  sweepDecodeGroups(Date.now());
+  pendingF2P6DecodeGroups.set(id, {
+    entries,
+    keyRaw,
+    indexBlob,
+    indexSegSalt,
+    dataInIndex,
+    indexDataPayloadOffset,
+    dataSegments: dataSegments || [],
+    chunkSize: chunkSize || 64,
+    dispatched: 0,
+    createdAt: Date.now(),
+  });
+  if (event.source)
+    event.source.postMessage({ type: "f2p6-decode-ready", id });
+}
 
 async function computeFileHash(id, idx) {
   const input = idx !== undefined ? id + "_" + idx : id;
@@ -1311,6 +1369,7 @@ async function handleF2P7DecodePrepare(event, msg) {
       false,
       ["decrypt"],
     );
+    sweepDecodeGroups(Date.now());
     pendingF2P7DecodeGroups.set(id, {
       entries,
       key,
@@ -1318,6 +1377,7 @@ async function handleF2P7DecodePrepare(event, msg) {
       dataSegments: dataSegments || [],
       dispatched: 0,
       blockCache: createBlockCache(4),
+      createdAt: Date.now(),
     });
     if (event.source)
       event.source.postMessage({ type: "f2p7-decode-ready", id });
@@ -1401,9 +1461,13 @@ async function serveF2P7DecodeStream(id, idx) {
       });
     }
     dataSegments.sort((a, b) => a.segID - b.segID);
-    group.prepared = { indexInfo, dataSegments };
+    group.prepared = {
+      indexInfo,
+      dataSegments,
+      segs: buildSegmentMap(indexInfo, dataSegments),
+    };
   }
-  const { indexInfo, dataSegments } = group.prepared;
+  const { indexInfo, dataSegments, segs } = group.prepared;
 
   const fileSize = entry.size;
   const headers = attachHdr();
@@ -1441,7 +1505,7 @@ async function serveF2P7DecodeStream(id, idx) {
               idx,
               off,
               take,
-              { cache: group.blockCache },
+              { cache: group.blockCache, segs },
             );
             p.catch(() => {}); // 错误在 await 时抛出
             queue.push(p);
