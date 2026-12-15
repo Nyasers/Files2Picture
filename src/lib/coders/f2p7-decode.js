@@ -275,7 +275,7 @@ export async function verifyDataSegment(blob, indexInfo) {
 
 // ── 段映射 ──────────────────────────────────────
 
-function buildSegmentMap(indexInfo, dataSegments) {
+export function buildSegmentMap(indexInfo, dataSegments) {
   const all = [];
   const blockSize = indexInfo.blockSize ?? BLOCK_SIZE;
   if (indexInfo.dataInIndex > 0) {
@@ -456,11 +456,26 @@ export async function extractFileDataRange(
   const end = Math.min(start + rangeLen, entry.globalOffset + entry.size);
   const len = Math.max(0, end - start);
   if (len === 0) return new Uint8Array(0);
-  const segs = buildSegmentMap(indexInfo, dataSegments);
+  const segs = opts?.segs ?? buildSegmentMap(indexInfo, dataSegments);
   return extractGlobalRange(indexInfo, segs, start, end, opts?.cache);
 }
 
 // ── 便捷：一次解码全部卷 ────────────────────────
+
+/** 明文块 FIFO 缓存（decodeAll 内部复用：共享块只解一次） */
+function createPlainCache(maxBlocks) {
+  const map = new Map();
+  return {
+    get(k) {
+      return map.get(k);
+    },
+    set(k, v) {
+      if (map.has(k)) map.delete(k);
+      map.set(k, v);
+      while (map.size > maxBlocks) map.delete(map.keys().next().value);
+    },
+  };
+}
 
 /**
  * 给一组分卷（Uint8Array 或 Blob）与密码，解出全部文件。
@@ -497,13 +512,21 @@ export async function decodeAll(blobs, password, opts = {}) {
   }
 
   const files = [];
+  const segs = buildSegmentMap(indexInfo, dataSegments);
+  const cache = createPlainCache(4);
   for (let i = 0; i < indexInfo.entries.length; i++) {
     const e = indexInfo.entries[i];
     if (!plan.available[i]) {
       files.push({ name: e.name, size: e.size, data: null, missing: true });
       continue;
     }
-    const data = await extractFileData(indexInfo, dataSegments, i);
+    const data = await extractGlobalRange(
+      indexInfo,
+      segs,
+      e.globalOffset,
+      e.globalOffset + e.size,
+      cache,
+    );
     files.push({ name: e.name, size: e.size, data });
   }
   return {

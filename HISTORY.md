@@ -58,6 +58,16 @@
 - 内存峰值：编码 4 块 × 2 MiB ≈ 8 MiB；解码预取 4 块明文 ≈ 4 MiB + 块缓存 4 MiB
 - 测试：185 全量在默认并发 4 下通过；浏览器实测 5 MiB 编码完成、3 MiB 多文件解码并批量下载完成
 
+### 泄漏修复 + 编码直推 + decodeAll 块缓存
+
+- 解码分组子集化：DecodePanel 只把本次要下载的条目交给 SW（`prepareF2P7Decode(indices)` / `prepareF2P6Decode(indices)`），`group.entries.length` 即请求数，用完即删；原先把全量 entries 放进 group，只下部分文件时 group（含 key 与 4 MiB 块缓存）永久残留
+- 补上丢了的 `handleF2P6DecodePrepare`（SW 有调用无定义，F2P6 解码分组下载此前会 ReferenceError）
+- 解码分组加 `createdAt` + `sweepDecodeGroups` 10 分钟 TTL 兜底清理（legacy / F2P6 / F2P7）
+- 编码：`createBmp7Sink.writeBlock` 整块直推，头/表先 flush，之后密文块不再复制进 4 MiB 缓冲；`readGlobalData` 跨多文件改 `Promise.all` 并发读
+- 解码：`buildSegmentMap` 导出，SW prepared 时算一次 `segs` 传入；`decodeAll` 内部用明文块 FIFO 缓存（4 块）
+- 实测 10000 × 1 KiB：`decodeAll` 15,911 ms → 171 ms（93×，共享块只解一次）；64 MiB encode 242 ms / decode 267 ms 持平
+- 测试 185 通过；浏览器实测子集批量下载 2/3、单文件下载均正常
+
 ## 2026-12-14
 
 ### 像素区几何改为正方形

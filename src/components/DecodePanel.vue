@@ -386,11 +386,11 @@ async function downloadFile(idx) {
   const ent = decodeResult.value.entries[idx];
   try {
     if (decodeResult.value.type === "f2p7") {
-      const gid = await prepareF2P7Decode();
-      triggerDownload("/files?id=" + gid + "&idx=" + idx);
+      const gid = await prepareF2P7Decode([idx]);
+      triggerDownload("/files?id=" + gid + "&idx=0");
     } else if (decodeResult.value.type === "f2p6") {
-      const gid = await prepareF2P6Decode();
-      triggerDownload("/files?id=" + gid + "&idx=" + idx);
+      const gid = await prepareF2P6Decode([idx]);
+      triggerDownload("/files?id=" + gid + "&idx=0");
     } else {
       await waitForSw();
       const jobId = Date.now() + "";
@@ -422,14 +422,14 @@ async function batchDownload() {
 
   try {
     if (decodeResult.value.type === "f2p7") {
-      const gid = await prepareF2P7Decode();
-      for (const idx of indices) {
-        triggerDownload("/files?id=" + gid + "&idx=" + idx);
+      const gid = await prepareF2P7Decode(indices);
+      for (let k = 0; k < indices.length; k++) {
+        triggerDownload("/files?id=" + gid + "&idx=" + k);
       }
     } else if (decodeResult.value.type === "f2p6") {
-      const gid = await prepareF2P6Decode();
-      for (const idx of indices) {
-        triggerDownload("/files?id=" + gid + "&idx=" + idx);
+      const gid = await prepareF2P6Decode(indices);
+      for (let k = 0; k < indices.length; k++) {
+        triggerDownload("/files?id=" + gid + "&idx=" + k);
       }
     } else {
       await waitForSw();
@@ -491,14 +491,14 @@ async function detectF2P7Index() {
   };
 }
 
-// F2P7：把索引卷与数据卷交给 SW，返回下载分组 id
-async function prepareF2P7Decode() {
+// F2P7：只把本次要下载的条目交给 SW（子集化，group 用完即删，不留全量引用）
+async function prepareF2P7Decode(indices) {
   await waitForSw();
   const gid = Date.now() + "";
   sendToSW({
     type: "f2p7-decode-group",
     id: gid,
-    entries: decodeResult.value.entries.map((e) => ({
+    entries: indices.map((i) => decodeResult.value.entries[i]).map((e) => ({
       name: e.name,
       size: e.size,
       globalOffset: e.globalOffset,
@@ -513,13 +513,13 @@ async function prepareF2P7Decode() {
   return gid;
 }
 
-async function prepareF2P6Decode() {
+async function prepareF2P6Decode(indices) {
   await waitForSw();
   const rawKey = await crypto.subtle.exportKey("raw", decodeResult.value.indexInfo.key);
   const gid = Date.now() + "";
   sendToSW({
     type: "f2p6-decode-group", id: gid,
-    entries: decodeResult.value.indexInfo.entries.map(e => ({ name: e.name, size: e.size, globalOffset: e.globalOffset })),
+    entries: indices.map((i) => decodeResult.value.indexInfo.entries[i]).map(e => ({ name: e.name, size: e.size, globalOffset: e.globalOffset })),
     keyRaw: Array.from(new Uint8Array(rawKey)),
     indexBlob: decodeResult.value.indexInfo.bmpMeta.blob,
     indexSegSalt: Array.from(decodeResult.value.indexInfo.segSalt),

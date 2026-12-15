@@ -208,6 +208,13 @@ export function createBmp7Sink(headerBytes, push, chunkCap) {
         total += take;
       }
     },
+    /** 整块直推：先把缓冲里的小段（头/表）吐出去，之后密文块不复制直接 push */
+    writeBlock(src) {
+      if (done) throw new Error("BMP 流已结束");
+      if (off > 0) flush();
+      push(src);
+      total += src.length;
+    },
     finish() {
       if (done) return;
       done = true;
@@ -253,19 +260,18 @@ function buildStarts(files) {
 }
 
 async function readGlobalData(files, starts, offset, length) {
-  const parts = [];
-  let remaining = length;
-  let off = offset;
-  // 定位起点
-  let i = 0;
+  // 定位起点（前缀和二分）
   let lo = 0;
   let hi = files.length - 1;
   while (lo < hi) {
     const mid = (lo + hi + 1) >> 1;
-    if (starts[mid] <= off) lo = mid;
+    if (starts[mid] <= offset) lo = mid;
     else hi = mid - 1;
   }
-  i = lo;
+  const segs = [];
+  let remaining = length;
+  let off = offset;
+  let i = lo;
   while (remaining > 0 && i < files.length) {
     const fileStart = off - starts[i];
     if (fileStart >= files[i].size) {
@@ -273,13 +279,20 @@ async function readGlobalData(files, starts, offset, length) {
       continue;
     }
     const take = Math.min(files[i].size - fileStart, remaining);
-    parts.push(await readChunk(files[i], fileStart, fileStart + take, take));
+    segs.push({ file: files[i], start: fileStart, end: fileStart + take, take });
     remaining -= take;
     off += take;
     i++;
   }
   if (remaining > 0) throw new Error("读取文件数据不足: 仍缺 " + remaining + " 字节");
-  if (parts.length === 1) return parts[0];
+  if (segs.length === 1) {
+    const s = segs[0];
+    return readChunk(s.file, s.start, s.end, s.take);
+  }
+  // 跨多文件并发读（小块文件多时串行 await 会成为瓶颈）
+  const parts = await Promise.all(
+    segs.map((s) => readChunk(s.file, s.start, s.end, s.take)),
+  );
   return concatBytes(parts);
 }
 
@@ -495,7 +508,7 @@ async function writeDataBlocks(
   if (total <= 0) {
     // 数据段最少一块：dataLen=0 也写一个空明文块（密文即 16 字节 tag）
     const cipher = await aesGcmEncrypt(new Uint8Array(0), key, material, 0);
-    sink.write(cipher);
+    sink.writeBlock(cipher);
     opts?.onProgress?.(progLo + progSpan);
     return;
   }
@@ -526,7 +539,7 @@ async function writeDataBlocks(
     const { p, take } = inFlight.shift();
     const cipher = await p;
     if (opts?.isCancelled?.()) return;
-    sink.write(cipher);
+    sink.writeBlock(cipher);
     written += take;
     opts?.onProgress?.(progLo + progSpan * (written / total));
     launch();
