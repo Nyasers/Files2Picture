@@ -18,7 +18,7 @@ import {
   decodeHeader as decodeHeader7,
   extractFileDataRange as extractFileDataRange7,
 } from "./lib/coders/f2p7-decode.js";
-import { volumeFileName } from "./lib/coders/f2p7-const.js";
+import { volumeFileName, nextChunkLen } from "./lib/coders/f2p7-const.js";
 
 // ═══════════════════════════════════════════════
 // PWA 缓存配置 — hash-manifest 驱动，替代 TTL SWR
@@ -1317,6 +1317,7 @@ async function handleF2P7DecodePrepare(event, msg) {
       indexBlob,
       dataSegments: dataSegments || [],
       dispatched: 0,
+      blockCache: createBlockCache(4),
     });
     if (event.source)
       event.source.postMessage({ type: "f2p7-decode-ready", id });
@@ -1331,8 +1332,26 @@ async function handleF2P7DecodePrepare(event, msg) {
 }
 
 /**
+ * 明文块小缓存（FIFO 汰换）：同一批多个文件共享同一块时只解一次。
+ * 4 块 ≈ 4 MiB（v1 1 MiB 块）。
+ */
+function createBlockCache(maxBlocks) {
+  const map = new Map();
+  return {
+    get(k) {
+      return map.get(k);
+    },
+    set(k, v) {
+      if (map.has(k)) map.delete(k);
+      map.set(k, v);
+      while (map.size > maxBlocks) map.delete(map.keys().next().value);
+    },
+  };
+}
+
+/**
  * F2P7 解码流式响应 — 被 /file/<hash>/<filename> 调用。
- * 按版本块大小（v0 512 KiB / v1 1 MiB）循环 extractFileDataRange7 流式输出。
+ * 按块对齐切片（nextChunkLen），每块最多解一次；块缓存跨文件复用。
  */
 async function serveF2P7DecodeStream(id, idx) {
   const group = pendingF2P7DecodeGroups.get(id);
@@ -1345,42 +1364,46 @@ async function serveF2P7DecodeStream(id, idx) {
   if (group.dispatched >= group.entries.length)
     pendingF2P7DecodeGroups.delete(id);
 
-  // 用 decodeHeader7 从 54 字节头重建索引卷的 indexInfo
-  const ih = await decodeHeader7(group.indexBlob);
-  const indexInfo = {
-    key: group.key,
-    entries: group.entries,
-    dataInIndex: ih.dataLen,
-    bfOffBits: ih.bfOffBits,
-    w: ih.w,
-    h: ih.h,
-    material: ih.material,
-    batchId: ih.batchId,
-    segID: 0,
-    C: ih.C,
-    dataCipherLen: ih.C,
-    blob: group.indexBlob,
-    version: ih.version,
-    blockSize: ih.blockSize,
-  };
+  // 卷头只解析一次，缓存在 group 上（同批多文件共用）
+  if (!group.prepared) {
+    const ih = await decodeHeader7(group.indexBlob);
+    const indexInfo = {
+      key: group.key,
+      entries: group.entries,
+      dataInIndex: ih.dataLen,
+      bfOffBits: ih.bfOffBits,
+      w: ih.w,
+      h: ih.h,
+      material: ih.material,
+      batchId: ih.batchId,
+      segID: 0,
+      C: ih.C,
+      dataCipherLen: ih.C,
+      blob: group.indexBlob,
+      version: ih.version,
+      blockSize: ih.blockSize,
+    };
 
-  // 各数据卷：读头并比对 batchId，重建 { segID, dataSize, bfOffBits, material, C, blob }
-  const dataSegments = [];
-  for (const seg of group.dataSegments || []) {
-    const dh = await decodeHeader7(seg.blob);
-    if (dh.segID === 0) continue;
-    if ((dh.batchId >>> 0) !== (indexInfo.batchId >>> 0))
-      throw new Error("E_BATCH: 分卷 batchId 不一致（卷 " + dh.segID + "）");
-    dataSegments.push({
-      segID: dh.segID,
-      dataSize: dh.dataLen,
-      bfOffBits: dh.bfOffBits,
-      material: dh.material,
-      C: dh.C,
-      blob: seg.blob,
-    });
+    // 各数据卷：读头并比对 batchId，重建 { segID, dataSize, bfOffBits, material, C, blob }
+    const dataSegments = [];
+    for (const seg of group.dataSegments || []) {
+      const dh = await decodeHeader7(seg.blob);
+      if (dh.segID === 0) continue;
+      if ((dh.batchId >>> 0) !== (indexInfo.batchId >>> 0))
+        throw new Error("E_BATCH: 分卷 batchId 不一致（卷 " + dh.segID + "）");
+      dataSegments.push({
+        segID: dh.segID,
+        dataSize: dh.dataLen,
+        bfOffBits: dh.bfOffBits,
+        material: dh.material,
+        C: dh.C,
+        blob: seg.blob,
+      });
+    }
+    dataSegments.sort((a, b) => a.segID - b.segID);
+    group.prepared = { indexInfo, dataSegments };
   }
-  dataSegments.sort((a, b) => a.segID - b.segID);
+  const { indexInfo, dataSegments } = group.prepared;
 
   const fileSize = entry.size;
   const headers = attachHdr();
@@ -1398,20 +1421,22 @@ async function serveF2P7DecodeStream(id, idx) {
   jobs.set(gjId, job);
   postToClients({ type: "job-new", jobId: gjId, ...job });
 
-  const CHUNK = 512 * 1024;
+  const blockSize = indexInfo.blockSize || 524288;
   const stream = new ReadableStream({
     async start(controller) {
       postToClients({ type: "job-start", jobId: gjId });
       try {
         let offset = 0;
         while (offset < fileSize && !job.cancelled) {
-          const take = Math.min(CHUNK, fileSize - offset);
+          // 切片止于块边界，每块最多解一次
+          const take = nextChunkLen(entry.globalOffset, offset, fileSize, blockSize);
           const chunk = await extractFileDataRange7(
             indexInfo,
             dataSegments,
             idx,
             offset,
             take,
+            { cache: group.blockCache },
           );
           if (job.cancelled) break;
           if (chunk.length === 0) break;

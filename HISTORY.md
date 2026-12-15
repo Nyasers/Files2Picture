@@ -41,6 +41,15 @@
 - 单卷：`F2P.<shortId>.bmp`；多卷：`F2P.<shortId>.<hex 卷号>.bmp`，宽度按最大卷号的十六进制位数（2 卷 1 位，17 卷 2 位，257 卷 3 位）
 - 之前固定 8 位（`00000000`），单卷也带 `.0`
 
+### 解码效率：块对齐切片 + 明文块缓存 + 卷头缓存
+
+- `serveF2P7DecodeStream` 不再固定 512 KiB 切片：`nextChunkLen` 止于 GCM 块边界，v1 1 MiB 块每块只解一次（原先每块被两个 512 KiB chunk 各解一遍）
+- 新增明文块缓存 `group.blockCache`（FIFO 4 块 ≈ 4 MiB）：`extractFileDataRange(..., { cache })` 命中即切块，同批小文件共享块只解一次
+- 卷头与 segment map 只解析一次，缓存在 `group.prepared`（原先每个文件重新 `decodeHeader` 全部卷）
+- 实测（Node 16 核）：并发加密 par 4/8 → 1.4–1.9×，但 spec 实测端到端瓶颈是下载写盘 364 MB/s，块级并行不划算，未做
+- sink 每块 1 MiB 复制 + 每 4 MiB 新分配缓冲未改（收益 ~0.1 ms/MiB，涉及缓冲所有权，不划算）
+- 测试：`nextChunkLen` 边界；缓存命中只解一次；1.5 MiB 流式模拟只解 2 块
+
 ## 2026-12-14
 
 ### 像素区几何改为正方形

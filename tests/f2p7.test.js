@@ -36,6 +36,7 @@ import {
   BLOCK_CIPHER,
   BLOCK_SIZE,
   volumeFileName,
+  nextChunkLen,
 } from "../src/lib/coders/f2p7-const.js";
 
 // ── 工具 ────────────────────────────────────────
@@ -463,6 +464,56 @@ test("v1 块大小 1 MiB：数据 tag 按 1 MiB 一块计；v0 仍 512 KiB", asy
   const h0 = await decodeHeader(r0.blobs[0]);
   assert.equal(h0.blockSize, 524288);
   assert.equal(h0.C, data.length + 16 * 5, "2 MiB + 1 字节 = 5 块");
+});
+
+test("nextChunkLen：切片止于块边界或文件末尾", () => {
+  const MB = 1024 * 1024;
+  assert.equal(nextChunkLen(0, 0, 3 * MB, MB), MB);
+  assert.equal(nextChunkLen(0, MB - 1, 3 * MB, MB), 1);
+  assert.equal(nextChunkLen(0, MB, 3 * MB, MB), MB);
+  assert.equal(nextChunkLen(500, 0, 10, MB), 10, "短于到块边界的剩余，取文件末尾");
+  assert.equal(nextChunkLen(MB - 5, 0, 100, MB), 5, "从块边界前开始，先到块边");
+});
+
+test("extractFileDataRange 传 cache：同一块第二次命中，不再解密", async () => {
+  const datas = [rnd(1000, 1), rnd(1000, 2), rnd(1000, 3)];
+  const files = datas.map((d, i) => mkFile("f" + i + ".bin", d));
+  const r = await encodeAll(files, "pw", 0);
+  const idx = await decodeIndexSegment(r.blobs[0], "pw");
+  const map = new Map();
+  let sets = 0;
+  const cache = {
+    get(k) { return map.get(k); },
+    set(k, v) { sets++; map.set(k, v); },
+  };
+  for (let i = 0; i < 3; i++) {
+    const part = await extractFileDataRange(idx, [], i, 0, 1000, { cache });
+    assert.ok(eqBytes(part, datas[i]), "文件 " + i + " 内容");
+  }
+  assert.equal(sets, 1, "3 个文件共 1 块，应只解密并写入缓存一次");
+});
+
+test("解码流式模拟：块对齐切片 + 缓存，1.5 MiB 文件每块只解一次", async () => {
+  const data = rnd(1536 * 1024 + 7, 77);
+  const r = await encodeAll([mkFile("big.bin", data)], "pw", 0);
+  const idx = await decodeIndexSegment(r.blobs[0], "pw");
+  const map = new Map();
+  let sets = 0;
+  const cache = {
+    get(k) { return map.get(k); },
+    set(k, v) { sets++; map.set(k, v); },
+  };
+  const entry = idx.entries[0];
+  const out = new Uint8Array(data.length);
+  let off = 0;
+  while (off < data.length) {
+    const take = nextChunkLen(entry.globalOffset, off, data.length, 1048576);
+    const part = await extractFileDataRange(idx, [], 0, off, take, { cache });
+    out.set(part, off);
+    off += part.length;
+  }
+  assert.ok(eqBytes(out, data), "拼接结果应与原文一致");
+  assert.equal(sets, 2, "1.5 MiB 只应解 2 块（每块一次）");
 });
 
 test("volumeFileName：单卷无编号，多卷按实际宽度对齐", () => {

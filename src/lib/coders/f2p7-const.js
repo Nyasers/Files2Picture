@@ -139,6 +139,16 @@ export function varintSize(value) {
 }
 
 /**
+ * 解码流式分块：从文件内偏移 offset 起的切片长度，止于所在 GCM 块边界或文件末尾。
+ * 块对齐后每块最多解密一次。
+ */
+export function nextChunkLen(globalOffset, offset, fileSize, blockSize) {
+  const pos = globalOffset + offset;
+  const blockEnd = (Math.floor(pos / blockSize) + 1) * blockSize;
+  return Math.min(blockEnd - pos, fileSize - offset);
+}
+
+/**
  * 编码产物下载文件名：
  *   单卷：F2P.<shortId>.bmp（不附加卷号）
  *   多卷：F2P.<shortId>.<卷号>.bmp，卷号十六进制，宽度按最大卷号的实际位数对齐
