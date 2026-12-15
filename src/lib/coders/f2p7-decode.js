@@ -362,7 +362,7 @@ function missingMessage(indexInfo, plan) {
 
 // ── 段内明文区间解密 ────────────────────────────
 
-async function decryptLocal(seg, key, start, len) {
+async function decryptLocal(seg, key, start, len, cache) {
   const out = new Uint8Array(len);
   if (len <= 0) return out;
   const blockSize = seg.blockSize ?? BLOCK_SIZE;
@@ -377,15 +377,19 @@ async function decryptLocal(seg, key, start, len) {
       throw new Error(
         "E_BLOCK: 数据块缺失或不完整 segID=" + seg.segID + " 块=" + j,
       );
-    const abs = seg.bfOffBits + blockCipherOff;
-    const cipher = new Uint8Array(await seg.blob.slice(abs, abs + cipherLen).arrayBuffer());
-    let plain;
-    try {
-      plain = await aesGcmDecrypt(cipher, key, seg.material, j);
-    } catch {
-      throw new Error(
-        "E_BLOCK: 数据块认证失败 segID=" + seg.segID + " 块=" + j,
-      );
+    const cacheKey = seg.segID + ":" + j;
+    let plain = cache ? cache.get(cacheKey) : undefined;
+    if (!plain) {
+      const abs = seg.bfOffBits + blockCipherOff;
+      const cipher = new Uint8Array(await seg.blob.slice(abs, abs + cipherLen).arrayBuffer());
+      try {
+        plain = await aesGcmDecrypt(cipher, key, seg.material, j);
+      } catch {
+        throw new Error(
+          "E_BLOCK: 数据块认证失败 segID=" + seg.segID + " 块=" + j,
+        );
+      }
+      cache?.set(cacheKey, plain);
     }
     const blockPlainStart = j * blockSize;
     const localStart = Math.max(start, blockPlainStart);
@@ -401,7 +405,7 @@ async function decryptLocal(seg, key, start, len) {
 // ── 文件数据提取 ────────────────────────────────
 
 /** 从全局区间 [gStart, gEnd) 取出并解密 */
-async function extractGlobalRange(indexInfo, segs, gStart, gEnd) {
+async function extractGlobalRange(indexInfo, segs, gStart, gEnd, cache) {
   const len = gEnd - gStart;
   const out = new Uint8Array(len);
   let written = 0;
@@ -412,7 +416,7 @@ async function extractGlobalRange(indexInfo, segs, gStart, gEnd) {
     const re = Math.min(gEnd, seg.globalEnd);
     if (re <= rs) continue;
     const localStart = rs - seg.globalStart;
-    const part = await decryptLocal(seg, indexInfo.key, localStart, re - rs);
+    const part = await decryptLocal(seg, indexInfo.key, localStart, re - rs, cache);
     out.set(part, rs - gStart);
     written += re - rs;
   }
@@ -442,6 +446,7 @@ export async function extractFileDataRange(
   fileIdx,
   rangeStart,
   rangeLen,
+  opts,
 ) {
   if (rangeStart == null) return extractFileData(indexInfo, dataSegments, fileIdx);
   const entry = indexInfo.entries[fileIdx];
@@ -452,7 +457,7 @@ export async function extractFileDataRange(
   const len = Math.max(0, end - start);
   if (len === 0) return new Uint8Array(0);
   const segs = buildSegmentMap(indexInfo, dataSegments);
-  return extractGlobalRange(indexInfo, segs, start, end);
+  return extractGlobalRange(indexInfo, segs, start, end, opts?.cache);
 }
 
 // ── 便捷：一次解码全部卷 ────────────────────────
